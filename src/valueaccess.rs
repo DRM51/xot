@@ -649,14 +649,9 @@ impl Xot {
     #[cold]
     #[inline(never)]
     fn compact_string_value(&self, node: Node) -> String {
-        match self.view(node) {
-            NodeView::Document | NodeView::Element(_) => descendants_to_string(self, node),
-            NodeView::Text(text) | NodeView::Comment(text) | NodeView::Attribute(_, text) => {
-                text.to_string()
-            }
-            NodeView::ProcessingInstruction(_, data) => data.unwrap_or("").to_string(),
-            NodeView::Namespace(_, namespace_id) => self.namespace_str(namespace_id).to_string(),
-        }
+        let reader = self.compact_reader(node).expect("a node of a compact tree");
+        let place = reader.place(node).expect("a node of its tree");
+        reader.string_value(place).into_owned()
     }
 
     /// Check two nodes for semantic equality.

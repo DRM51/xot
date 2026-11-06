@@ -20,6 +20,7 @@
 //! slot went up, or the slot holds no tree. A slot retires after 4,095 trees,
 //! so a registry holds at most 2^20 trees at once and about 2^32 over its
 //! life.
+use std::borrow::Cow;
 use std::fmt;
 
 use ahash::HashMap;
@@ -30,9 +31,11 @@ use crate::parsedtree::ParsedTree;
 use crate::xmlvalue::{Namespace, NodeView, ValueType};
 use crate::{NameId, NamespaceId, PrefixId};
 
+pub mod reader;
 mod sink;
 mod walk;
 
+pub use reader::CompactReader;
 pub(crate) use sink::CompactSink;
 pub(crate) use walk::CompactOutputWalk;
 
@@ -275,6 +278,29 @@ impl Buffer {
             chunk.shrink_to_fit();
         }
         self.chunks.shrink_to_fit();
+    }
+
+    /// The text from `start` to the end of the `last_len` bytes at `last`:
+    /// one slice if they are in one chunk, else joined. All that is in the
+    /// chunks between is part of it, in order, with nothing else in between.
+    fn range(&self, start: u32, last: u32, last_len: u32) -> Cow<'_, str> {
+        let (first_chunk, first_at) = chunk_of(start);
+        let (last_chunk, last_at) = chunk_of(last);
+        let last_end = last_at + last_len as usize;
+        if first_chunk == last_chunk {
+            return Cow::Borrowed(&self.chunks[first_chunk][first_at..last_end]);
+        }
+        let first = &self.chunks[first_chunk][first_at..];
+        let middle = &self.chunks[first_chunk + 1..last_chunk];
+        let end = &self.chunks[last_chunk][..last_end];
+        let len = first.len() + middle.iter().map(String::len).sum::<usize>() + end.len();
+        let mut joined = String::with_capacity(len);
+        joined.push_str(first);
+        for chunk in middle {
+            joined.push_str(chunk);
+        }
+        joined.push_str(end);
+        Cow::Owned(joined)
     }
 
     /// The `len` bytes at `place`, all in one chunk.
@@ -570,6 +596,65 @@ impl CompactTree {
         place - first
     }
 
+    /// The text of the subtree from `place`, whose last record is at `end`:
+    /// the text buffer holds it in document order, from its first text node to
+    /// its last one, and nothing else.
+    #[inline(always)]
+    fn subtree_text(&self, place: u32, end: u32) -> Cow<'_, str> {
+        let mut first = place + 1;
+        loop {
+            if first > end {
+                return Cow::Borrowed("");
+            }
+            if self.kind(first) == KIND_TEXT {
+                break;
+            }
+            first += 1;
+        }
+        let mut last = end;
+        while self.kind(last) != KIND_TEXT {
+            last -= 1;
+        }
+        let (start, last) = (self.record(first).a, self.record(last));
+        if start == last.a {
+            return Cow::Borrowed(self.text(last));
+        }
+        self.texts.range(start, last.a, last.b)
+    }
+
+    /// Where a walk along siblings from a node ends, among the nodes of its
+    /// category: the last place that can hold a sibling when `K` is `NEXT`,
+    /// the first sibling otherwise; `None` without a parent.
+    #[inline(always)]
+    fn sibling_tail<const K: usize>(&self, place: u32) -> Option<u32> {
+        let record = self.record(place);
+        if record.parent == NO_PARENT {
+            return None;
+        }
+        let parent = self.record(record.parent);
+        let kind = record.kind();
+        let first_normal = record.parent + 1 + parent.b;
+        Some(if K == NEXT {
+            if is_abnormal(kind) {
+                let mut tail = place;
+                while tail + 1 < first_normal && self.kind(tail + 1) == kind {
+                    tail += 1;
+                }
+                tail
+            } else {
+                parent.end()
+            }
+        } else if is_abnormal(kind) {
+            let mut tail = place;
+            while tail - 1 > record.parent && self.kind(tail - 1) == kind {
+                tail -= 1;
+            }
+            tail
+        } else {
+            first_normal
+        })
+    }
+
     /// The node at `place`, by value.
     #[inline(always)]
     pub(crate) fn view(&self, place: u32) -> NodeView<'_> {
@@ -801,20 +886,6 @@ impl CompactTree {
 // or to a part of one: that would keep the state of the walk in memory on the
 // steps through slots too.
 
-/// With the feature `compact-arm-count`, count a call of an arm.
-macro_rules! arm_called {
-    () => {
-        #[cfg(feature = "compact-arm-count")]
-        ARM_CALLS.with(|calls| calls.set(calls.get() + 1));
-    };
-}
-
-#[cfg(feature = "compact-arm-count")]
-thread_local! {
-    /// The calls of the arms so far on this thread.
-    static ARM_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 /// The panic of a read of a node whose tree was removed.
 #[cold]
 #[inline(never)]
@@ -851,7 +922,6 @@ pub(crate) fn no_value_arm(registry: &Registry, key: u32) -> ! {
 #[cold]
 #[inline(never)]
 pub(crate) fn is_removed_arm(registry: &Registry, key: u32) -> bool {
-    arm_called!();
     registry.get(key).is_none()
 }
 
@@ -860,7 +930,6 @@ pub(crate) fn is_removed_arm(registry: &Registry, key: u32) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn link_arm<const K: usize>(registry: &Registry, key: u32, index1: u32) -> u32 {
-    arm_called!();
     index1_or_0(registry.tree(key).link::<K>(place_of(index1)))
 }
 
@@ -870,7 +939,6 @@ pub(crate) fn link_arm<const K: usize>(registry: &Registry, key: u32, index1: u3
 #[cold]
 #[inline(never)]
 pub(crate) fn same_category_arm<const K: usize>(registry: &Registry, key: u32, index1: u32) -> u32 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(index1);
     let sibling = tree.link::<K>(place);
@@ -884,7 +952,6 @@ pub(crate) fn same_category_arm<const K: usize>(registry: &Registry, key: u32, i
 #[cold]
 #[inline(never)]
 pub(crate) fn first_normal_child_arm(registry: &Registry, key: u32, index1: u32) -> u32 {
-    arm_called!();
     index1_or_0(registry.tree(key).first_normal_child(place_of(index1)))
 }
 
@@ -892,7 +959,6 @@ pub(crate) fn first_normal_child_arm(registry: &Registry, key: u32, index1: u32)
 #[cold]
 #[inline(never)]
 pub(crate) fn last_normal_child_arm(registry: &Registry, key: u32, index1: u32) -> u32 {
-    arm_called!();
     index1_or_0(registry.tree(key).last_normal_child(place_of(index1)))
 }
 
@@ -900,7 +966,6 @@ pub(crate) fn last_normal_child_arm(registry: &Registry, key: u32, index1: u32) 
 #[cold]
 #[inline(never)]
 pub(crate) fn is_normal_arm(registry: &Registry, key: u32, index1: u32) -> bool {
-    arm_called!();
     !is_abnormal(registry.tree(key).kind(place_of(index1)))
 }
 
@@ -914,7 +979,6 @@ pub(crate) fn children_bounds_arm<const SUBSET: u8>(
     key: u32,
     index1: u32,
 ) -> u64 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(index1);
     let record = tree.record(place);
@@ -946,36 +1010,7 @@ pub(crate) fn children_bounds_arm<const SUBSET: u8>(
 #[cold]
 #[inline(never)]
 pub(crate) fn sibling_tail_arm<const K: usize>(registry: &Registry, key: u32, index1: u32) -> u32 {
-    arm_called!();
-    let tree = registry.tree(key);
-    let place = place_of(index1);
-    let record = tree.record(place);
-    if record.parent == NO_PARENT {
-        return 0;
-    }
-    let parent = tree.record(record.parent);
-    let kind = record.kind();
-    let first_normal = record.parent + 1 + parent.b;
-    let tail = if K == NEXT {
-        if is_abnormal(kind) {
-            let mut tail = place;
-            while tail + 1 < first_normal && tree.kind(tail + 1) == kind {
-                tail += 1;
-            }
-            tail
-        } else {
-            parent.end()
-        }
-    } else if is_abnormal(kind) {
-        let mut tail = place;
-        while tail - 1 > record.parent && tree.kind(tail - 1) == kind {
-            tail -= 1;
-        }
-        tail
-    } else {
-        first_normal
-    };
-    index1_of(tail)
+    index1_or_0(registry.tree(key).sibling_tail::<K>(place_of(index1)))
 }
 
 /// A step along siblings from the node `head`, in the walk that ends at
@@ -988,7 +1023,6 @@ pub(crate) fn siblings_step_arm<const K: usize>(
     head: u32,
     tail: u32,
 ) -> u32 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(head);
     if K == NEXT {
@@ -1014,7 +1048,6 @@ pub(crate) fn following_start_arm<const NORMAL: bool>(
     key: u32,
     index1: u32,
 ) -> u32 {
-    arm_called!();
     let tree = registry.tree(key);
     let after = tree.record(place_of(index1)).end() + 1;
     index1_or_0(if NORMAL {
@@ -1033,7 +1066,6 @@ pub(crate) fn following_step_arm<const NORMAL: bool>(
     key: u32,
     index1: u32,
 ) -> u32 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(index1);
     let after = if NORMAL {
@@ -1049,7 +1081,6 @@ pub(crate) fn following_step_arm<const NORMAL: bool>(
 #[cold]
 #[inline(never)]
 pub(crate) fn reverse_preorder_start_arm(registry: &Registry, key: u32, index1: u32) -> u32 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(index1);
     if is_abnormal(tree.kind(place)) {
@@ -1068,7 +1099,6 @@ pub(crate) fn reverse_preorder_step_arm<const NORMAL: bool>(
     key: u32,
     index1: u32,
 ) -> u32 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(index1);
     index1_or_0(if NORMAL {
@@ -1088,7 +1118,6 @@ pub(crate) fn traverse_step_arm<const END: bool>(
     index1: u32,
     root: u32,
 ) -> u64 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(index1);
     pack_edge(if END {
@@ -1108,7 +1137,6 @@ pub(crate) fn reverse_traverse_step_arm<const NORMAL: bool, const END: bool>(
     index1: u32,
     root: u32,
 ) -> u64 {
-    arm_called!();
     let tree = registry.tree(key);
     let place = place_of(index1);
     pack_edge(if END {
@@ -1124,7 +1152,6 @@ pub(crate) fn reverse_traverse_step_arm<const NORMAL: bool, const END: bool>(
 #[cold]
 #[inline(never)]
 pub(crate) fn xml_id_arm(registry: &Registry, document: NodeId, id: &str) -> Option<NodeId> {
-    arm_called!();
     let key = document.generation();
     let tree = registry.tree(key);
     if document.index1() != FIRST_INDEX1 {
@@ -1137,7 +1164,6 @@ pub(crate) fn xml_id_arm(registry: &Registry, document: NodeId, id: &str) -> Opt
 #[cold]
 #[inline(never)]
 pub(crate) fn parsed_tree_arm(registry: &Registry, key: u32) -> ParsedTree {
-    arm_called!();
     registry.tree(key).parsed_tree(key)
 }
 
@@ -1173,7 +1199,6 @@ impl<'a> ArmView<'a> {
 #[cold]
 #[inline(never)]
 pub(crate) fn view_arm(registry: &Registry, key: u32, index1: u32) -> ArmView<'_> {
-    arm_called!();
     let tree = registry.tree(key);
     let record = tree.record(place_of(index1));
     let (a, b) = (record.a, record.b);
@@ -1192,8 +1217,13 @@ pub(crate) fn view_arm(registry: &Registry, key: u32, index1: u32) -> ArmView<'_
 #[cold]
 #[inline(never)]
 pub(crate) fn value_type_arm(registry: &Registry, key: u32, index1: u32) -> ValueType {
-    arm_called!();
-    match registry.tree(key).kind(place_of(index1)) {
+    value_type_of(registry.tree(key).kind(place_of(index1)))
+}
+
+/// The type of a node of a kind.
+#[inline(always)]
+const fn value_type_of(kind: u32) -> ValueType {
+    match kind {
         KIND_DOCUMENT => ValueType::Document,
         KIND_ELEMENT => ValueType::Element,
         KIND_TEXT => ValueType::Text,
@@ -1208,7 +1238,6 @@ pub(crate) fn value_type_arm(registry: &Registry, key: u32, index1: u32) -> Valu
 #[cold]
 #[inline(never)]
 pub(crate) fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
-    arm_called!();
     let tree = registry.tree(key);
     let record = tree.record(place_of(index1));
     (record.kind() == KIND_TEXT).then(|| tree.text(record))
@@ -1218,7 +1247,6 @@ pub(crate) fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&st
 #[cold]
 #[inline(never)]
 pub(crate) fn comment_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
-    arm_called!();
     let tree = registry.tree(key);
     let record = tree.record(place_of(index1));
     (record.kind() == KIND_COMMENT).then(|| tree.value(record.a))
@@ -1228,7 +1256,6 @@ pub(crate) fn comment_arm(registry: &Registry, key: u32, index1: u32) -> Option<
 #[cold]
 #[inline(never)]
 pub(crate) fn element_name_arm(registry: &Registry, key: u32, index1: u32) -> Option<NameId> {
-    arm_called!();
     let record = registry.tree(key).record(place_of(index1));
     (record.kind() == KIND_ELEMENT).then_some(NameId(record.a))
 }
@@ -1238,7 +1265,6 @@ pub(crate) fn element_name_arm(registry: &Registry, key: u32, index1: u32) -> Op
 #[cold]
 #[inline(never)]
 pub(crate) fn node_name_arm(registry: &Registry, key: u32, index1: u32) -> Option<NameId> {
-    arm_called!();
     let record = registry.tree(key).record(place_of(index1));
     matches!(
         record.kind(),
@@ -1251,7 +1277,6 @@ pub(crate) fn node_name_arm(registry: &Registry, key: u32, index1: u32) -> Optio
 #[cold]
 #[inline(never)]
 pub(crate) fn namespace_arm(registry: &Registry, key: u32, index1: u32) -> Option<Namespace> {
-    arm_called!();
     match registry.tree(key).view(place_of(index1)) {
         NodeView::Namespace(prefix_id, namespace_id) => Some(Namespace {
             prefix_id,
@@ -1265,7 +1290,6 @@ pub(crate) fn namespace_arm(registry: &Registry, key: u32, index1: u32) -> Optio
 #[cold]
 #[inline(never)]
 pub(crate) fn attribute_arm(registry: &Registry, key: u32, index1: u32) -> Option<(NameId, &str)> {
-    arm_called!();
     match registry.tree(key).view(place_of(index1)) {
         NodeView::Attribute(name_id, value) => Some((name_id, value)),
         _ => None,
@@ -1280,7 +1304,6 @@ pub(crate) fn processing_instruction_arm(
     key: u32,
     index1: u32,
 ) -> Option<(NameId, Option<&str>)> {
-    arm_called!();
     match registry.tree(key).view(place_of(index1)) {
         NodeView::ProcessingInstruction(target, data) => Some((target, data)),
         _ => None,
@@ -1348,7 +1371,6 @@ impl<'a> DescendantWalk<'a> {
     /// The next node.
     #[inline(always)]
     pub(crate) fn step(&mut self) -> Option<NodeId> {
-        arm_called!();
         let place = self.next;
         if place > self.end {
             return None;
@@ -1391,7 +1413,6 @@ impl<'a> TraverseWalk<'a> {
     /// The next edge.
     #[inline(always)]
     pub(crate) fn step(&mut self) -> Option<NodeEdge> {
-        arm_called!();
         let (place, end) = self.next?;
         let node_id = handle(place, self.key);
         if end {
@@ -1419,15 +1440,6 @@ fn handle(place: u32, key: u32) -> NodeId {
 #[inline(always)]
 pub(crate) fn node_or_none(index1: u32, key: u32) -> Option<NodeId> {
     (index1 != 0).then(|| NodeId::compact(index1, key))
-}
-
-/// The calls of the arms so far on this thread.
-#[cfg(feature = "compact-arm-count")]
-impl crate::Xot {
-    /// The calls of the arms so far on this thread.
-    pub fn compact_arm_calls() -> u64 {
-        ARM_CALLS.with(|calls| calls.get())
-    }
 }
 
 #[cfg(test)]

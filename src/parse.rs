@@ -1944,10 +1944,13 @@ impl Xot {
 /// - After that, [`Xot::is_removed`] of a handle of the tree is true and any
 ///   other read of it panics, by name.
 ///   A removal does not add to [`Xot::dropped_parsed_trees`].
-/// - Reads that take several steps cost a little more than in a mutable tree,
-///   such as [`Xot::next_sibling`] and [`Xot::parent`]; a few take as many steps
-///   as the tree is deep there, such as [`Xot::previous_sibling`] and
-///   [`Xot::last_child`].
+/// - A read through a `Xot` costs a little more than in a mutable tree, as it
+///   makes one call more; a few take as many steps as the tree is deep there,
+///   such as [`Xot::previous_sibling`] and [`Xot::last_child`]. Walks over many
+///   nodes that read each of them go faster through
+///   [`CompactReader`](crate::CompactReader), which is several times faster than
+///   a mutable tree. The string value, the copy and the serialization of a node
+///   go that way by themselves.
 /// - A handle prints and hashes differently from that of a mutable tree.
 ///
 /// A compact tree has at most 2^29 nodes, and a `Xot` holds at most 2^20 live

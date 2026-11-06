@@ -188,6 +188,13 @@
   compact trees and about 2^32 over its life. A document beyond these parses
   into a mutable tree, and `Xot::compact_stats` counts how often.
 
+- `Xot::compact_reader` gives a `CompactReader`, whose reads of a compact tree
+  go straight to its nodes, with one lookup of the tree: kind and name tests,
+  the string value as one slice where it can be, and walks without an
+  allocation. A walk through it takes a third to two thirds of the time of the
+  same walk through a mutable tree. `Xot::string_value`, `Xot::clone_node` and
+  the serializers read a compact tree that way by themselves.
+
 - `NodeView` and `Xot::view`: a read of the value of a node by value (see
   the breaking changes). `NodeView::value_type` gives its `ValueType`, and
   `NodeView::to_value` an owned `Value` with what it holds.

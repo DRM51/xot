@@ -1,6 +1,8 @@
 //! Every read and walk of a compact parse of a document against the same read
 //! of its mutable parse: the arms have to give the node at the same place.
 
+use std::borrow::Cow;
+
 use crate::{Axis, LevelOrder, Node, NodeEdge, NodeView, Xot};
 
 /// A generated document with the shape of business data: a root with many
@@ -776,4 +778,233 @@ fn the_html_writer_gives_what_it_gives_for_a_mutable_parse() {
     let written = html.to_string(parsed).unwrap();
     assert_eq!(html.to_string(copy).unwrap(), written);
     assert!(written.starts_with("<!DOCTYPE html><html>"));
+}
+
+/// Each read and walk of a reader against the same read of the `Xot`.
+fn check_reader(doc: &str) {
+    let mut xot = Xot::new();
+    let copy = xot.parse_compact(doc).unwrap();
+    let reader = xot.compact_reader(copy).unwrap();
+    let tree = xot.parsed_tree(copy).unwrap();
+    assert_eq!(reader.node_count() as usize, tree.node_count());
+    let places = |nodes: &mut dyn Iterator<Item = Node>| {
+        nodes
+            .map(|node| reader.place(node).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for place in 0..reader.node_count() {
+        let node = reader.node(place);
+        assert_eq!(tree.node(place as usize), Some(node));
+        assert_eq!(reader.place(node), Some(place));
+        assert_eq!(reader.value_type(place), xot.value_type(node));
+        assert_eq!(
+            format!("{:?}", reader.view(place)),
+            format!("{:?}", xot.view(node))
+        );
+        assert_eq!(reader.is_element(place), xot.is_element(node));
+        assert_eq!(reader.is_text(place), xot.is_text(node));
+        assert_eq!(reader.is_document(place), xot.is_document(node));
+        assert_eq!(
+            reader.is_normal(place),
+            !xot.is_attribute_node(node) && !xot.is_namespace_node(node)
+        );
+        assert_eq!(reader.node_name(place), xot.node_name(node));
+        if let Some(name) = xot.node_name(node) {
+            assert_eq!(reader.is_element_named(place, name), xot.is_element(node));
+            assert_eq!(
+                reader.is_attribute_named(place, name),
+                xot.is_attribute_node(node)
+            );
+        }
+        let other = xot.xml_space_name();
+        assert_eq!(
+            reader.is_element_named(place, other),
+            xot.is_element(node) && xot.node_name(node) == Some(other)
+        );
+        assert_eq!(reader.text_str(place), xot.text_str(node));
+        assert_eq!(reader.string_value(place), xot.string_value(node));
+        let value = reader.node_string_value(place);
+        if xot.is_element(node) || xot.is_document(node) {
+            assert_eq!(value, "");
+        } else {
+            assert_eq!(value, xot.string_value(node));
+        }
+        let one = |found: Option<Node>| found.map(|node| reader.place(node).unwrap());
+        assert_eq!(reader.parent(place), one(xot.parent(node)));
+        assert_eq!(reader.first_child(place), one(xot.first_child(node)));
+        assert_eq!(reader.last_child(place), one(xot.last_child(node)));
+        assert_eq!(reader.next_sibling(place), one(xot.next_sibling(node)));
+        assert_eq!(
+            reader.previous_sibling(place),
+            one(xot.previous_sibling(node))
+        );
+        assert_eq!(
+            reader.children(place).collect::<Vec<_>>(),
+            places(&mut xot.children(node))
+        );
+        assert_eq!(
+            reader.reverse_children(place).collect::<Vec<_>>(),
+            places(&mut xot.reverse_children(node))
+        );
+        assert_eq!(
+            reader.attributes(place).collect::<Vec<_>>(),
+            places(&mut xot.attribute_nodes(node))
+        );
+        assert_eq!(
+            reader.namespaces(place).collect::<Vec<_>>(),
+            places(&mut xot.namespaces(node).nodes())
+        );
+        assert_eq!(
+            reader.descendants(place).collect::<Vec<_>>(),
+            places(&mut xot.descendants(node))
+        );
+        assert_eq!(
+            reader.all_descendants(place).collect::<Vec<_>>(),
+            places(&mut xot.all_descendants(node))
+        );
+        for name in [xot.xml_space_name(), xot.name("record").unwrap_or(other)] {
+            assert_eq!(
+                reader.elements_named(place, name).collect::<Vec<_>>(),
+                reader
+                    .descendants(place)
+                    .filter(|&node| reader.is_element_named(node, name))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(name) = xot.element(node).map(|element| element.name()) {
+            assert_eq!(
+                reader.elements_named(place, name).collect::<Vec<_>>(),
+                reader
+                    .descendants(place)
+                    .filter(|&node| reader.is_element_named(node, name))
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            reader.ancestors(place).collect::<Vec<_>>(),
+            places(&mut xot.ancestors(node))
+        );
+        assert_eq!(
+            reader.following_siblings(place).collect::<Vec<_>>(),
+            places(&mut xot.following_siblings(node))
+        );
+        assert_eq!(
+            reader.preceding_siblings(place).collect::<Vec<_>>(),
+            places(&mut xot.preceding_siblings(node))
+        );
+    }
+}
+
+#[test]
+fn a_reader_reads_as_the_xot_does() {
+    for doc in EDGE_DOCUMENTS {
+        check_reader(doc);
+    }
+    check_reader(&business_document(8));
+}
+
+#[test]
+fn a_scan_for_a_name_goes_over_boxes() {
+    let doc = business_document(4000);
+    let mut xot = Xot::new();
+    let copy = xot.parse_compact(&doc).unwrap();
+    let reader = xot.compact_reader(copy).unwrap();
+    assert!(reader.node_count() > 1 << 16);
+    let name = xot.name("urn:example:none").unwrap_or(xot.xml_space_name());
+    assert_eq!(reader.elements_named(0, name).count(), 0);
+    let ns = xot.namespace("urn:example:a").unwrap();
+    let row = xot.name_ns("row", ns).unwrap();
+    let all: Vec<u32> = reader
+        .descendants(0)
+        .filter(|&node| reader.is_element_named(node, row))
+        .collect();
+    assert!(all.len() > 8000);
+    assert_eq!(reader.elements_named(0, row).collect::<Vec<_>>(), all);
+    // from a node in the middle: only its subtree
+    let root = reader
+        .children(0)
+        .find(|&child| reader.is_element(child))
+        .unwrap();
+    let middle = reader.children(root).nth(5000).unwrap();
+    let some: Vec<u32> = reader
+        .descendants(middle)
+        .filter(|&node| reader.is_element_named(node, row))
+        .collect();
+    assert_eq!(reader.elements_named(middle, row).collect::<Vec<_>>(), some);
+}
+
+#[test]
+fn a_reader_is_for_a_compact_tree_only() {
+    let mut xot = Xot::new();
+    let parsed = xot.parse("<a/>").unwrap();
+    assert!(xot.compact_reader(parsed).is_none());
+    let copy = xot.parse_compact("<a/>").unwrap();
+    let other = xot.parse_compact("<b><c/></b>").unwrap();
+    let reader = xot.compact_reader(copy).unwrap();
+    assert_eq!(reader.place(parsed), None);
+    assert_eq!(reader.place(other), None, "a node of another tree");
+    assert_eq!(
+        panic_message(|| {
+            reader.node(reader.node_count());
+        }),
+        "a place in the compact tree"
+    );
+    xot.remove(copy).unwrap();
+    assert_eq!(
+        panic_message(|| {
+            xot.compact_reader(copy);
+        }),
+        "a node of a removed compact tree"
+    );
+}
+
+#[test]
+fn a_string_value_is_a_slice_within_a_chunk_and_joined_across_chunks() {
+    let mut doc = String::from("<a><!--c--><b/>");
+    let mut expected = String::new();
+    for i in 0..4000 {
+        let text = format!("text {i};");
+        doc.push_str(&format!("<c x=\"{i}\"><!--n-->{text}<?p q?></c>"));
+        expected.push_str(&text);
+    }
+    doc.push_str("</a>");
+    let mut xot = Xot::new();
+    let copy = xot.parse_compact(&doc).unwrap();
+    let reader = xot.compact_reader(copy).unwrap();
+    assert_eq!(reader.string_value(0), expected);
+    assert_eq!(xot.string_value(copy), expected);
+    assert!(matches!(reader.string_value(0), Cow::Owned(_)));
+    let a = reader.first_child(0).unwrap();
+    let b = reader.children(a).nth(1).unwrap();
+    assert!(matches!(reader.string_value(b), Cow::Borrowed("")));
+    let first = reader.children(a).nth(2).unwrap();
+    assert!(matches!(
+        reader.string_value(first),
+        Cow::Borrowed("text 0;")
+    ));
+    let (mut slices, mut joined) = (0, 0);
+    for place in reader
+        .descendants(0)
+        .filter(|&place| reader.is_element(place))
+    {
+        match reader.string_value(place) {
+            Cow::Borrowed(_) => slices += 1,
+            Cow::Owned(_) => joined += 1,
+        }
+    }
+    assert_eq!(joined, 1, "the elements with the text of several chunks");
+    assert!(slices >= 4000);
+}
+
+#[test]
+fn a_string_value_with_text_that_moved_to_a_larger_chunk() {
+    // a text that grew past its chunk leaves nothing behind in it
+    let long = "w".repeat(700);
+    let doc = format!("<a><b>x</b><c>{long}<![CDATA[{long}]]>{long}</c><d>y</d></a>");
+    let mut xot = Xot::new();
+    let parsed = xot.parse(&doc).unwrap();
+    let copy = xot.parse_compact(&doc).unwrap();
+    assert_eq!(xot.string_value(copy), xot.string_value(parsed));
+    let reader = xot.compact_reader(copy).unwrap();
+    assert_eq!(reader.string_value(0), xot.string_value(parsed));
 }

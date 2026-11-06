@@ -90,6 +90,8 @@ mod xmlvalue;
 mod xotdata;
 
 pub use access::{Axis, NodeEdge};
+pub use compact::reader as compact_reader;
+pub use compact::CompactReader;
 pub use error::{Error, ParseError};
 pub use id::{NameId, NamespaceId, PrefixId};
 pub use levelorder::LevelOrder;
