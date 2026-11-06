@@ -669,6 +669,9 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn clone_node(&mut self, node: Node) -> Node {
+        if node.get().is_compact() {
+            return self.clone_compact(node);
+        }
         let value = self.value(node);
 
         let top = match value {
@@ -761,6 +764,38 @@ impl Xot {
             // it's a document
             top
         }
+    }
+
+    /// [`Xot::clone_node`] of a node of a compact tree: its subtree is in
+    /// document order, without two texts in a row and with the namespace and
+    /// attribute nodes of an element first, so each copy goes last under the
+    /// copy of its parent.
+    #[cold]
+    #[inline(never)]
+    fn clone_compact(&mut self, node: Node) -> Node {
+        let node_id = node.get();
+        let (key, root) = (node_id.generation(), compact::place_of(node_id.index1()));
+        let tree = self.arena.compact().tree(key);
+        let end = tree.record(root).end();
+        let value = tree.view(root).to_value();
+        let top = self.new_node(value);
+        // the copies of the open nodes, each with the end of its source
+        let mut open = vec![(end, top)];
+        for place in root + 1..=end {
+            while open.last().is_some_and(|&(end, _)| end < place) {
+                open.pop();
+            }
+            let tree = self.arena.compact().tree(key);
+            let value = tree.view(place).to_value();
+            let end = tree.record(place).end();
+            let copy = self.new_node(value);
+            let &(_, parent) = open.last().expect("the top is open");
+            self.arena.append_fresh(parent.get(), copy.get());
+            if end > place {
+                open.push((end, copy));
+            }
+        }
+        top
     }
 
     /// Clone a node and its descendants into a new unattached tree.

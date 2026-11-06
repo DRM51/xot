@@ -3,6 +3,7 @@ use genawaiter::rc::gen;
 use genawaiter::yield_;
 
 use crate::access::NodeEdge;
+use crate::compact;
 use crate::error::Error;
 use crate::id::{NameId, NamespaceId, PrefixId};
 use crate::output::FullnameSerializer;
@@ -423,14 +424,18 @@ impl Xot {
     ///
     /// For anything else, it's `None`.
     pub fn node_name(&self, node: Node) -> Option<NameId> {
-        match self.value(node) {
-            Value::Element(element) => Some(element.name()),
-            Value::Text(..) => None,
-            Value::ProcessingInstruction(pi) => Some(pi.target()),
-            Value::Comment(..) => None,
-            Value::Document => None,
-            Value::Attribute(attribute) => Some(attribute.name()),
-            Value::Namespace(_) => None,
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(Value::Element(element)) => Some(element.name()),
+            Some(Value::Text(..)) => None,
+            Some(Value::ProcessingInstruction(pi)) => Some(pi.target()),
+            Some(Value::Comment(..)) => None,
+            Some(Value::Document) => None,
+            Some(Value::Attribute(attribute)) => Some(attribute.name()),
+            Some(Value::Namespace(_)) => None,
+            None => {
+                compact::node_name_arm(self.arena.compact(), node_id.generation(), node_id.index1())
+            }
         }
     }
 

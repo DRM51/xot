@@ -2,7 +2,7 @@ use std::io::Write;
 
 use crate::error::Error;
 use crate::output::{
-    output_walk, reset_large_scratch, write_html, write_xml, Html5Elements, Output, OutputToken,
+    either_walk, reset_large_scratch, write_html, write_xml, Html5Elements, Output, OutputToken,
     TokenSerializeParameters, XmlRenderer, SCRATCH_CAPACITY,
 };
 use crate::output::{NoopNormalizer, Normalizer};
@@ -336,7 +336,7 @@ assert_eq!(s, "<doc>\u{1E0D}\u{0307}</doc>");
     /// namespaces have been expanded, and you have access to Xot names using
     /// familiar Xot APIs.
     pub fn outputs(&self, node: Node) -> impl Iterator<Item = (Node, Output<'_>)> {
-        output_walk(self, node)
+        either_walk(self, node)
     }
 
     /// Serialize node into outputs and tokens.
@@ -357,7 +357,7 @@ assert_eq!(s, "<doc>\u{1E0D}\u{0307}</doc>");
         parameters: TokenSerializeParameters,
         normalizer: N,
     ) -> impl Iterator<Item = (Node, Output<'a>, OutputToken)> + 'a {
-        let outputs = output_walk(self, node);
+        let outputs = either_walk(self, node);
         let mut renderer = XmlRenderer::new(self, node, parameters, normalizer);
         let mut scratch = String::with_capacity(SCRATCH_CAPACITY);
         outputs.map(move |(node, output)| {
@@ -392,7 +392,7 @@ assert_eq!(s, "<doc>\u{1E0D}\u{0307}</doc>");
         suppress_elements: &'a [NameId],
         normalizer: N,
     ) -> impl Iterator<Item = (Node, Output<'a>, PrettyOutputToken)> + 'a {
-        let outputs = output_walk(self, node);
+        let outputs = either_walk(self, node);
         let mut renderer = XmlRenderer::new(self, node, parameters, normalizer);
         let mut scratch = String::with_capacity(SCRATCH_CAPACITY);
         let mut pretty = Pretty::new(

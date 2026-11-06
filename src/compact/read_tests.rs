@@ -121,11 +121,11 @@ impl Forms<'_> {
             "previous_sibling {doc}"
         );
         assert_eq!(
-            self.view_text(xot.view_any(c)),
-            self.view_text(xot.view_any(m)),
+            self.view_text(xot.view(c)),
+            self.view_text(xot.view(m)),
             "view {doc}"
         );
-        assert_eq!(xot.text_str_any(c), xot.text_str_any(m), "text {doc}");
+        assert_eq!(xot.text_str(c), xot.text_str(m), "text {doc}");
         assert_eq!(
             self.all(xot.children(c)),
             xot.children(m).collect::<Vec<_>>()
@@ -169,6 +169,196 @@ impl Forms<'_> {
         if let (Some(parent_m), Some(parent_c)) = (xot.parent(m), xot.parent(c)) {
             assert_eq!(xot.child_index(parent_m, m), xot.child_index(parent_c, c));
         }
+    }
+
+    /// Each read of the value of a node, and the maps of its attributes and
+    /// namespaces.
+    fn check_value_reads(&self, m: Node, c: Node, doc: &str) {
+        let xot = self.xot;
+        assert_eq!(xot.value_type(c), xot.value_type(m), "{doc}");
+        assert_eq!(xot.element(c), xot.element(m), "{doc}");
+        if xot.is_element(m) {
+            assert_eq!(xot.get_element_name(c), xot.get_element_name(m), "{doc}");
+        }
+        assert_eq!(xot.comment_str(c), xot.comment_str(m), "{doc}");
+        assert_eq!(
+            format!("{:?}", xot.processing_instruction(c)),
+            format!("{:?}", xot.processing_instruction(m)),
+            "{doc}"
+        );
+        assert_eq!(
+            format!("{:?}", xot.namespace_node(c)),
+            format!("{:?}", xot.namespace_node(m)),
+            "{doc}"
+        );
+        assert_eq!(
+            format!("{:?}", xot.attribute_node(c)),
+            format!("{:?}", xot.attribute_node(m)),
+            "{doc}"
+        );
+        assert_eq!(xot.string_value(c), xot.string_value(m), "{doc}");
+        assert_eq!(xot.node_name(c), xot.node_name(m), "{doc}");
+        assert_eq!(xot.is_document(c), xot.is_document(m), "{doc}");
+        assert_eq!(xot.is_element(c), xot.is_element(m), "{doc}");
+        assert_eq!(xot.is_text(c), xot.is_text(m), "{doc}");
+        assert_eq!(xot.is_comment(c), xot.is_comment(m), "{doc}");
+        assert_eq!(
+            xot.is_processing_instruction(c),
+            xot.is_processing_instruction(m),
+            "{doc}"
+        );
+        assert_eq!(xot.is_namespace_node(c), xot.is_namespace_node(m), "{doc}");
+        assert_eq!(xot.is_attribute_node(c), xot.is_attribute_node(m), "{doc}");
+        assert_eq!(xot.text_content_str(c), xot.text_content_str(m), "{doc}");
+        assert_eq!(
+            xot.has_document_parent(c),
+            xot.has_document_parent(m),
+            "{doc}"
+        );
+        assert_eq!(
+            xot.is_document_element(c),
+            xot.is_document_element(m),
+            "{doc}"
+        );
+        assert_eq!(
+            self.parsed_of(xot.top_element(c)),
+            xot.top_element(m),
+            "{doc}"
+        );
+        assert_eq!(
+            xot.document_element(c)
+                .ok()
+                .map(|node| self.parsed_of(node)),
+            xot.document_element(m).ok(),
+            "{doc}"
+        );
+        assert_eq!(
+            xot.validate_well_formed_document(c).is_ok(),
+            xot.validate_well_formed_document(m).is_ok(),
+            "{doc}"
+        );
+        assert_eq!(
+            xot.node_name_ref(c).is_ok(),
+            xot.node_name_ref(m).is_ok(),
+            "{doc}"
+        );
+        assert_eq!(
+            format!("{:?}", xot.namespaces_in_scope(c).collect::<Vec<_>>()),
+            format!("{:?}", xot.namespaces_in_scope(m).collect::<Vec<_>>()),
+            "{doc}"
+        );
+
+        // the map of attributes
+        let (a, b) = (xot.attributes(c), xot.attributes(m));
+        assert_eq!(a.len(), b.len(), "{doc}");
+        assert_eq!(a.is_empty(), b.is_empty(), "{doc}");
+        assert_eq!(
+            a.iter().collect::<Vec<_>>(),
+            b.iter().collect::<Vec<_>>(),
+            "{doc}"
+        );
+        assert_eq!(
+            a.keys().collect::<Vec<_>>(),
+            b.keys().collect::<Vec<_>>(),
+            "{doc}"
+        );
+        assert_eq!(
+            a.values().collect::<Vec<_>>(),
+            b.values().collect::<Vec<_>>(),
+            "{doc}"
+        );
+        assert_eq!(a.to_vec(), b.to_vec(), "{doc}");
+        assert_eq!(a.to_hashmap(), b.to_hashmap(), "{doc}");
+        assert_eq!(self.all(a.nodes()), b.nodes().collect::<Vec<_>>(), "{doc}");
+        for key in b.keys() {
+            assert!(a.contains_key(key), "{doc}");
+            assert_eq!(a.get(key), b.get(key), "{doc}");
+            assert_eq!(self.one(a.get_node(key)), b.get_node(key), "{doc}");
+        }
+        let unknown = xot.xml_space_name();
+        assert_eq!(a.contains_key(unknown), b.contains_key(unknown), "{doc}");
+        assert_eq!(a.get(unknown), b.get(unknown), "{doc}");
+        assert_eq!(self.one(a.get_node(unknown)), b.get_node(unknown), "{doc}");
+
+        // the map of namespaces
+        let (a, b) = (xot.namespaces(c), xot.namespaces(m));
+        assert_eq!(a.len(), b.len(), "{doc}");
+        assert_eq!(a.is_empty(), b.is_empty(), "{doc}");
+        assert_eq!(
+            a.iter().collect::<Vec<_>>(),
+            b.iter().collect::<Vec<_>>(),
+            "{doc}"
+        );
+        assert_eq!(
+            a.keys().collect::<Vec<_>>(),
+            b.keys().collect::<Vec<_>>(),
+            "{doc}"
+        );
+        assert_eq!(
+            a.values().collect::<Vec<_>>(),
+            b.values().collect::<Vec<_>>(),
+            "{doc}"
+        );
+        assert_eq!(a.to_vec(), b.to_vec(), "{doc}");
+        assert_eq!(a.to_hashmap(), b.to_hashmap(), "{doc}");
+        assert_eq!(self.all(a.nodes()), b.nodes().collect::<Vec<_>>(), "{doc}");
+        for key in b.keys() {
+            assert!(a.contains_key(key), "{doc}");
+            assert_eq!(a.get(key), b.get(key), "{doc}");
+            assert_eq!(self.one(a.get_node(key)), b.get_node(key), "{doc}");
+        }
+
+        // comparisons, across the forms
+        assert!(xot.shallow_equal(c, m), "{doc}");
+        assert!(xot.deep_equal(c, m), "{doc}");
+        assert!(xot.deep_equal(m, c), "{doc}");
+        assert_eq!(
+            xot.deep_equal_xpath(c, m, |a, b| a == b),
+            xot.deep_equal_xpath(m, m, |a, b| a == b),
+            "{doc}"
+        );
+    }
+
+    /// What the serializers give from a node.
+    fn check_outputs(&self, m: Node, c: Node, doc: &str) {
+        let xot = self.xot;
+        let outputs = |outputs: Vec<(Node, crate::output::Output<'_>)>, to_parse: bool| {
+            outputs
+                .into_iter()
+                .map(|(node, output)| {
+                    let node = if to_parse { self.parsed_of(node) } else { node };
+                    format!("{node:?} {output:?}")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            outputs(xot.outputs(c).collect(), true),
+            outputs(xot.outputs(m).collect(), false),
+            "outputs {doc}"
+        );
+        assert_eq!(xot.to_string(c).ok(), xot.to_string(m).ok(), "{doc}");
+        let parameters = || crate::output::TokenSerializeParameters::default();
+        let tokens = |node: Node| {
+            xot.tokens(node, parameters(), crate::output::NoopNormalizer)
+                .map(|(_, output, token)| (format!("{output:?}"), token.space, token.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tokens(c), tokens(m), "tokens {doc}");
+        let pretty = |node: Node| {
+            xot.pretty_tokens(node, parameters(), &[], crate::output::NoopNormalizer)
+                .map(|(_, output, token)| (format!("{output:?}"), token.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pretty(c), pretty(m), "pretty_tokens {doc}");
+        let written = |node: Node, indentation: bool| {
+            let parameters = crate::output::xml::Parameters {
+                indentation: indentation.then(Default::default),
+                ..Default::default()
+            };
+            xot.serialize_xml_string(parameters, node).ok()
+        };
+        assert_eq!(written(c, false), written(m, false), "{doc}");
+        assert_eq!(written(c, true), written(m, true), "{doc}");
     }
 
     /// The walks from a node that take many steps.
@@ -341,9 +531,11 @@ fn check_document(doc: &str, walk_every: usize) {
         assert_eq!(tree.index(m), None);
         assert_eq!(parsed_tree.index(c), None);
         forms.check_point_reads(m, c, label);
+        forms.check_value_reads(m, c, label);
         if i % walk_every == 0 || i + 1 == nodes.len() {
             forms.check_walks(m, c, label);
             forms.check_traverse_steps(m, c, label);
+            forms.check_outputs(m, c, label);
         }
     }
 }
@@ -490,9 +682,98 @@ fn the_string_value_as_a_reader_of_views_and_texts_gets_it() {
     let copy = xot.parse_compact(&doc).unwrap();
     let joined = |node: Node| {
         xot.descendants(node)
-            .filter_map(|node| xot.text_str_any(node))
+            .filter_map(|node| xot.text_str(node))
             .collect::<String>()
     };
     assert_eq!(joined(copy), joined(parsed));
     assert_eq!(joined(copy), xot.string_value(parsed));
+}
+
+/// The clone of each node of `doc` from either form.
+fn check_clones(doc: &str) {
+    let mut xot = Xot::new();
+    let parsed = xot.parse(doc).unwrap();
+    let copy = xot.parse_compact(doc).unwrap();
+    let tree = xot.parsed_tree(copy).unwrap();
+    let parsed_tree = xot.parsed_tree(parsed).unwrap();
+    for i in 0..tree.node_count() {
+        let (m, c) = (parsed_tree.node(i).unwrap(), tree.node(i).unwrap());
+        for prefixes in [false, true] {
+            let (from_m, from_c) = if prefixes {
+                (xot.clone_with_prefixes(m), xot.clone_with_prefixes(c))
+            } else {
+                (xot.clone_node(m), xot.clone_node(c))
+            };
+            assert!(!xot.is_compact(from_c), "a clone is a mutable tree");
+            assert_ne!(from_c, c);
+            assert_eq!(xot.parent(from_c), None);
+            assert_eq!(
+                xot.to_string(from_c).ok(),
+                xot.to_string(from_m).ok(),
+                "{doc}"
+            );
+            let views = |xot: &Xot, node: Node| {
+                xot.all_descendants(node)
+                    .map(|node| {
+                        (
+                            format!("{:?}", xot.view(node)),
+                            xot.parent(node).is_some(),
+                            xot.all_children(node).count(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(views(&xot, from_c), views(&xot, from_m), "{doc}");
+            assert!(xot.deep_equal(from_c, c), "{doc}");
+            // a clone can change
+            if xot.is_element(from_c) {
+                let text = xot.new_text("x");
+                xot.append(from_c, text).unwrap();
+                assert!(!xot.deep_equal(from_c, c), "{doc}");
+            }
+            xot.remove(from_m).unwrap();
+            xot.remove(from_c).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_clone_of_a_compact_node_is_the_clone_of_a_mutable_node() {
+    for doc in EDGE_DOCUMENTS {
+        check_clones(doc);
+    }
+    check_clones(&business_document(3));
+}
+
+#[test]
+fn the_maps_of_a_node_without_any() {
+    // a map of a node with no room for one is empty, on either form
+    let doc = r#"<a xmlns:p="urn:example:p" p:x="1" y="2">t<!--c--><?p d?><b/></a>"#;
+    check_document(doc, 1);
+}
+
+#[test]
+fn a_document_in_many_chunks_reads_alike() {
+    // long values of every kind, so that the buffers have many chunks
+    let mut doc = String::from("<a>");
+    for i in 0..2000 {
+        let long = "v".repeat(i % 100);
+        doc.push_str(&format!(
+            "<b x=\"{long}\" y=\"{i}\">{long}<!--{long}-->{i}<?p {long}?>{long}</b>"
+        ));
+    }
+    doc.push_str("</a>");
+    check_document(&doc, 997);
+}
+
+#[test]
+fn the_html_writer_gives_what_it_gives_for_a_mutable_parse() {
+    let doc = r#"<html><head><title>t</title></head><body x="1"><!--c--><p>one<br/>two</p></body></html>"#;
+    let mut xot = Xot::new();
+    let parsed = xot.parse(doc).unwrap();
+    let copy = xot.parse_compact(doc).unwrap();
+    let html = xot.html5();
+    let written = html.to_string(parsed).unwrap();
+    assert_eq!(html.to_string(copy).unwrap(), written);
+    assert!(written.starts_with("<!DOCTYPE html><html>"));
 }

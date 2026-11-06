@@ -27,5 +27,5 @@ pub(crate) use pretty::Pretty;
 pub use pretty::PrettyOutputToken;
 pub(crate) use scope::NameScope;
 pub use serializer::{Output, OutputToken};
-pub(crate) use walk::output_walk;
+pub(crate) use walk::{compact_output_walk, either_walk, output_walk};
 pub(crate) use xml_serializer::{reset_large_scratch, write_xml, XmlRenderer, SCRATCH_CAPACITY};

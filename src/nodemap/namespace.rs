@@ -1,4 +1,4 @@
-use crate::xmlvalue::{Namespace, Value, ValueCategory};
+use crate::xmlvalue::{Namespace, NodeView, Value, ValueCategory};
 use crate::{NamespaceId, Node, PrefixId, Xot};
 
 use super::core::{key_bit, MutableNodeMap, NodeMap, ValueAdapter};
@@ -17,6 +17,25 @@ impl ValueAdapter<PrefixId, NamespaceId> for NamespaceAdapter {
     fn entries(xot: &Xot, node: Node) -> impl Iterator<Item = (Node, &Value)> + '_ {
         xot.all_children_values(node)
             .take_while(|(_, value)| value.value_category() == ValueCategory::Namespace)
+    }
+
+    #[inline]
+    fn read_entries(xot: &Xot, node: Node) -> impl Iterator<Item = (Node, Option<&Value>)> + '_ {
+        xot.namespace_children_with_values(node)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_entry(xot: &Xot, node: Node) -> (PrefixId, NamespaceId) {
+        match xot.view(node) {
+            NodeView::Namespace(prefix_id, namespace_id) => (prefix_id, namespace_id),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn owned(read: NamespaceId) -> NamespaceId {
+        read
     }
 
     // the map is the namespace nodes at the start of the children; a new one

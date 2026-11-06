@@ -1,4 +1,4 @@
-use crate::xmlvalue::{Attribute, Value, ValueCategory};
+use crate::xmlvalue::{Attribute, NodeView, Value, ValueCategory};
 use crate::{NameId, Node, Xot};
 
 use super::core::{key_bit, MutableNodeMap, NodeMap, ValueAdapter};
@@ -18,6 +18,25 @@ impl ValueAdapter<NameId, String> for AttributeAdapter {
         xot.all_children_values(node)
             .skip_while(|(_, value)| value.value_category() == ValueCategory::Namespace)
             .take_while(|(_, value)| value.value_category() == ValueCategory::Attribute)
+    }
+
+    #[inline]
+    fn read_entries(xot: &Xot, node: Node) -> impl Iterator<Item = (Node, Option<&Value>)> + '_ {
+        xot.attribute_children_with_values(node)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_entry(xot: &Xot, node: Node) -> (NameId, &str) {
+        match xot.view(node) {
+            NodeView::Attribute(name_id, value) => (name_id, value),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn owned(read: &str) -> String {
+        read.to_string()
     }
 
     // the map is the attribute nodes after the namespace nodes at the start

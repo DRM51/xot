@@ -2,6 +2,7 @@
 
 use crate::access::NodeEdge;
 use crate::arena::{self, NodeId};
+use crate::compact::CompactOutputWalk;
 use crate::id::{NamespaceId, PrefixId};
 use crate::xmlvalue::Value;
 use crate::xotdata::{Node, Xot};
@@ -53,6 +54,45 @@ pub(crate) fn output_walk<'a>(
         edges: xot.traverse_values(top),
         state: State::Edges,
         top_extra: Vec::new(),
+    }
+}
+
+/// The outputs of a node of either kind of tree, for the API that returns an
+/// iterator; the writers choose once, instead of [`either_walk`].
+pub(crate) enum EitherWalk<'a, I> {
+    Slots(OutputWalk<'a, I>),
+    Compact(CompactOutputWalk<'a>),
+}
+
+/// The outputs of `top` and its descendants, in either kind of tree.
+pub(crate) fn either_walk<'a>(
+    xot: &'a Xot,
+    top: Node,
+) -> EitherWalk<'a, impl Iterator<Item = (NodeEdge, &'a Value)> + 'a> {
+    if xot.is_compact(top) {
+        EitherWalk::Compact(compact_output_walk(xot, top))
+    } else {
+        EitherWalk::Slots(output_walk(xot, top))
+    }
+}
+
+/// The outputs of `top`, a node of a compact tree, and its descendants.
+pub(crate) fn compact_output_walk(xot: &Xot, top: Node) -> CompactOutputWalk<'_> {
+    CompactOutputWalk::new(xot, xot.arena.compact(), top)
+}
+
+impl<'a, I> Iterator for EitherWalk<'a, I>
+where
+    I: Iterator<Item = (NodeEdge, &'a Value)>,
+{
+    type Item = (Node, Output<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<(Node, Output<'a>)> {
+        match self {
+            EitherWalk::Slots(walk) => walk.next(),
+            EitherWalk::Compact(walk) => walk.next(),
+        }
     }
 }
 

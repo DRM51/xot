@@ -9,7 +9,10 @@ use crate::xotdata::{Node, Xot};
 
 use super::html5elements::Html5Elements;
 use super::xml_serializer::write_indentation;
-use super::{output_walk, reset_large_scratch, NameScope, Output, Pretty, SCRATCH_CAPACITY};
+use super::{
+    compact_output_walk, output_walk, reset_large_scratch, NameScope, Output, Pretty,
+    SCRATCH_CAPACITY,
+};
 
 /// Renders the outputs of a node as HTML 5 text, one token at a time, into a
 /// string that the caller gives.
@@ -277,14 +280,47 @@ pub(crate) fn write_html<N: Normalizer>(
     normalizer: N,
 ) -> Result<(), Error> {
     w.write_all(b"<!DOCTYPE html>")?;
-    let outputs = output_walk(xot, node);
-    let mut renderer = Html5Renderer::new(
+    let renderer = Html5Renderer::new(
         xot,
         html5_elements,
         node,
         &parameters.cdata_section_elements,
         normalizer,
     );
+    // one test for the whole document
+    if xot.is_compact(node) {
+        return write_compact_html(xot, html5_elements, &parameters, node, renderer, w);
+    }
+    let outputs = output_walk(xot, node);
+    write_html_outputs(xot, html5_elements, &parameters, outputs, renderer, w)
+}
+
+/// [`write_html`] of `node`, a node of a compact tree, in a function of its own:
+/// so the function of a node with a slot has no second copy of the loops.
+#[cold]
+#[inline(never)]
+fn write_compact_html<'a, N: Normalizer>(
+    xot: &'a Xot,
+    html5_elements: &'a Html5Elements,
+    parameters: &output::html5::Parameters,
+    node: Node,
+    renderer: Html5Renderer<'a, N>,
+    w: &mut dyn Write,
+) -> Result<(), Error> {
+    let outputs = compact_output_walk(xot, node);
+    write_html_outputs(xot, html5_elements, parameters, outputs, renderer, w)
+}
+
+/// Write `outputs` as [`write_html`] writes them.
+#[inline(always)]
+fn write_html_outputs<'a, N: Normalizer>(
+    xot: &'a Xot,
+    html5_elements: &'a Html5Elements,
+    parameters: &output::html5::Parameters,
+    outputs: impl Iterator<Item = (Node, Output<'a>)>,
+    mut renderer: Html5Renderer<'a, N>,
+    w: &mut dyn Write,
+) -> Result<(), Error> {
     let mut scratch = String::with_capacity(SCRATCH_CAPACITY);
     if let Some(indentation) = &parameters.indentation {
         let suppress = &indentation.suppress;

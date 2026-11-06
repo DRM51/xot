@@ -1,6 +1,6 @@
 use crate::output::Output;
 use crate::xotdata::{Node, Xot};
-use crate::{NameId, Value};
+use crate::{NameId, NodeView};
 
 /// Pretty output token
 ///
@@ -126,9 +126,9 @@ where
         // defined as inline
         self.xot
             .children(node)
-            .any(|child| match self.xot.value(child) {
-                Value::Text(_) => true,
-                Value::Element(element) => (self.is_inline)(element.name()),
+            .any(|child| match self.xot.view(child) {
+                NodeView::Text(_) => true,
+                NodeView::Element(name) => (self.is_inline)(name),
                 _ => false,
             })
     }

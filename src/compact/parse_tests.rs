@@ -219,8 +219,8 @@ fn check_same_result(xml: &str, options: ParseOptions) {
             assert_eq!(a.len(), b.len(), "{xml:?}");
             for (a, b) in a.into_iter().zip(b) {
                 assert_eq!(
-                    format!("{:?}", mutable.view_any(a)),
-                    format!("{:?}", compact.view_any(b)),
+                    format!("{:?}", mutable.view(a)),
+                    format!("{:?}", compact.view(b)),
                     "{xml:?}"
                 );
             }
@@ -288,7 +288,7 @@ fn parse_bytes_with_options_decodes_as_parse_bytes_does() {
     assert!(xot.is_compact(document));
     let p = xot.first_child(document).unwrap();
     let text = xot.first_child(p).unwrap();
-    assert_eq!(xot.text_str_any(text), Some("é"));
+    assert_eq!(xot.text_str(text), Some("é"));
     assert!(xot
         .parse_bytes_with_options(b"<p>\xe9</p>", options)
         .is_err());
@@ -309,7 +309,7 @@ fn text_in_several_pieces_across_a_chunk_boundary_is_one_node() {
     let a = xot.first_child(document).unwrap();
     let c = xot.next_sibling(xot.first_child(a).unwrap()).unwrap();
     let text = xot.first_child(c).unwrap();
-    assert_eq!(xot.text_str_any(text).unwrap().len(), 2701);
+    assert_eq!(xot.text_str(text).unwrap().len(), 2701);
 }
 
 #[test]

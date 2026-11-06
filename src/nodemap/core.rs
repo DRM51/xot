@@ -18,6 +18,13 @@ pub trait ValueAdapter<K, V> {
     fn children(xot: &Xot, parent: Node) -> impl Iterator<Item = Node> + '_ {
         Self::entries(xot, parent).map(|(node, _)| node)
     }
+    // the nodes of the map, in order, for a read: each with its value, if it
+    // has one; a node of a compact tree has none
+    fn read_entries(xot: &Xot, parent: Node) -> impl Iterator<Item = (Node, Option<&Value>)> + '_;
+    // the key and the value of a node of the map in a compact tree
+    fn compact_entry(xot: &Xot, node: Node) -> (K, Self::Read<'_>);
+    // the value of a read as a value of its own
+    fn owned(read: Self::Read<'_>) -> V;
     // in one pass over the children of `parent`, an element that is not
     // removed (see `MutableNodeMap::attach`): the first node of the map whose
     // value `found` accepts, `found` getting the values in order; otherwise
@@ -78,12 +85,21 @@ where
         }
     }
 
-    fn children(&self) -> impl Iterator<Item = Node> + '_ {
-        A::children(self.xot, self.parent)
+    fn children(&self) -> impl Iterator<Item = Node> + 'a {
+        A::read_entries(self.xot, self.parent).map(|(node, _)| node)
     }
 
-    fn entries(&self) -> impl Iterator<Item = (Node, &'a Value)> + '_ {
-        A::entries(self.xot, self.parent)
+    // the nodes of the map with their keys and their values by value, read
+    // from the node where it has no stored value
+    #[inline(always)]
+    fn entries(
+        &self,
+    ) -> Entries<'a, K, V, A, impl Iterator<Item = (Node, Option<&'a Value>)> + 'a> {
+        Entries {
+            xot: self.xot,
+            nodes: A::read_entries(self.xot, self.parent),
+            _map: std::marker::PhantomData,
+        }
     }
 
     /// Get the node representing the value in the map.
@@ -92,8 +108,8 @@ where
     /// element node as a parent, even though it's not in `xot.children(parent)`.
     pub fn get_node(&self, key: impl Into<K> + Copy) -> Option<Node> {
         self.entries()
-            .find(|(_, value)| A::key(value) == key.into())
-            .map(|(node, _)| node)
+            .find(|(_, found, _)| *found == key.into())
+            .map(|(node, _, _)| node)
     }
 
     /// Returns the number of entries in the map, also referred to as its 'length'.
@@ -110,12 +126,7 @@ where
 
     /// Return `true` if an equivalent to `key` exists in the map.
     pub fn contains_key(&self, key: impl Into<K> + Copy) -> bool {
-        for (_, value) in self.entries() {
-            if A::key(value) == key.into() {
-                return true;
-            }
-        }
-        false
+        self.entries().any(|(_, found, _)| found == key.into())
     }
 
     /// Return the value stored for `key`, if it is present, else `None`.
@@ -124,12 +135,8 @@ where
     /// [`NamespaceId`](crate::NamespaceId) for a namespace.
     pub fn get(&self, key: impl Into<K> + Copy) -> Option<A::Read<'a>> {
         self.entries()
-            .find(|(_, value)| A::key(value) == key.into())
-            .map(|(_, value)| A::read(value))
-    }
-
-    fn iter_value(&self) -> impl Iterator<Item = &'a Value> + '_ {
-        self.entries().map(|(_, value)| value)
+            .find(|(_, found, _)| *found == key.into())
+            .map(|(_, _, read)| read)
     }
 
     /// An iterator visiting all key-value pairs in insertion order. The iterator element type is
@@ -137,20 +144,19 @@ where
     /// `(NameId, &str)` for [`Attributes`](crate::Attributes) and
     /// `(PrefixId, NamespaceId)` for [`Namespaces`](crate::Namespaces).
     pub fn iter(&self) -> impl Iterator<Item = (K, A::Read<'a>)> + '_ {
-        self.iter_value()
-            .map(|value| (A::key(value), A::read(value)))
+        self.entries().map(|(_, key, read)| (key, read))
     }
 
     /// Copies the map entries into a new `Vec<(K, V)>`.
     pub fn to_vec(&self) -> Vec<(K, V)> {
-        self.iter_value()
-            .map(|value| (A::key(value), A::value(value).clone()))
+        self.entries()
+            .map(|(_, key, read)| (key, A::owned(read)))
             .collect()
     }
 
     /// An iterator visiting all keys in insertion order. The iterator element type is `K`.
     pub fn keys(&self) -> impl Iterator<Item = K> + '_ {
-        self.iter_value().map(move |value| A::key(value))
+        self.entries().map(|(_, key, _)| key)
     }
 
     /// An iterator visiting all values in insertion order, read by value. The
@@ -158,7 +164,7 @@ where
     /// [`Attributes`](crate::Attributes) and `NamespaceId` for
     /// [`Namespaces`](crate::Namespaces).
     pub fn values(&self) -> impl Iterator<Item = A::Read<'a>> + '_ {
-        self.iter_value().map(move |value| A::read(value))
+        self.entries().map(|(_, _, read)| read)
     }
 
     /// An iterator visiting all the nodes in insertion order.
@@ -169,10 +175,39 @@ where
     /// Convert into a hashmap
     pub fn to_hashmap(&self) -> AHashMap<K, V> {
         let mut m = AHashMap::new();
-        for value in self.iter_value() {
-            m.insert(A::key(value), A::value(value).clone());
+        for (_, key, read) in self.entries() {
+            m.insert(key, A::owned(read));
         }
         m
+    }
+}
+
+/// The entries of a [`NodeMap`]. A node with a stored value has this on its
+/// way without a call, as [`ValueAdapter::compact_entry`] is out of line.
+struct Entries<'a, K, V, A, I> {
+    xot: &'a Xot,
+    nodes: I,
+    _map: std::marker::PhantomData<(K, V, A)>,
+}
+
+impl<'a, K, V, A, I> Iterator for Entries<'a, K, V, A, I>
+where
+    A: ValueAdapter<K, V>,
+    I: Iterator<Item = (Node, Option<&'a Value>)>,
+    V: 'a,
+{
+    type Item = (Node, K, A::Read<'a>);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (node, value) = self.nodes.next()?;
+        Some(match value {
+            Some(value) => (node, A::key(value), A::read(value)),
+            None => {
+                let (key, read) = A::compact_entry(self.xot, node);
+                (node, key, read)
+            }
+        })
     }
 }
 

@@ -25,18 +25,16 @@ use std::fmt;
 use ahash::HashMap;
 
 use crate::arena::{NodeEdge, NodeId, FIRST, NEXT, PARENT, PREVIOUS};
+use crate::id::IdIndex;
 use crate::parsedtree::ParsedTree;
-#[cfg(any(test, feature = "compact-reads"))]
-use crate::{
-    id::IdIndex,
-    xmlvalue::{NodeView, Value},
-    xotdata::{Node, Xot},
-    NameId, NamespaceId, PrefixId,
-};
+use crate::xmlvalue::{Namespace, NodeView, ValueType};
+use crate::{NameId, NamespaceId, PrefixId};
 
 mod sink;
+mod walk;
 
 pub(crate) use sink::CompactSink;
+pub(crate) use walk::CompactOutputWalk;
 
 /// The bits of [`Record::end_kind`] below the kind.
 pub(crate) const KIND_SHIFT: u32 = 29;
@@ -53,11 +51,14 @@ pub(crate) const NO_DATA: u32 = u32::MAX;
 pub(crate) const FIRST_INDEX1: u32 = (1 << 31) + 1;
 
 /// The children of a node that a walk gives: all of them, those that are not
-/// namespace or attribute nodes, those that are, or the attribute nodes.
+/// namespace or attribute nodes, those that are, the attribute nodes, or the
+/// namespace nodes.
 pub(crate) const SUBSET_ALL: u8 = 0;
 pub(crate) const SUBSET_NORMAL: u8 = 1;
 pub(crate) const SUBSET_ABNORMAL: u8 = 2;
 pub(crate) const SUBSET_ATTRIBUTES: u8 = 3;
+/// The namespace nodes among the children of a node.
+pub(crate) const SUBSET_NAMESPACES: u8 = 4;
 
 /// The position plus one of the node at `place` of a compact tree.
 #[inline(always)]
@@ -67,7 +68,7 @@ const fn index1_of(place: u32) -> u32 {
 
 /// The place in its tree of the node of a compact tree at a position plus one.
 #[inline(always)]
-const fn place_of(index1: u32) -> u32 {
+pub(crate) const fn place_of(index1: u32) -> u32 {
     index1.wrapping_sub(FIRST_INDEX1)
 }
 
@@ -557,6 +558,39 @@ impl CompactTree {
         self.record(place).kind()
     }
 
+    /// How many of the nodes at the places from `first` up to `past`, which
+    /// are the namespace and attribute nodes of an element, are namespace
+    /// nodes: they come first.
+    #[inline(always)]
+    fn namespace_count(&self, first: u32, past: u32) -> u32 {
+        let mut place = first;
+        while place < past && self.kind(place) == KIND_NAMESPACE {
+            place += 1;
+        }
+        place - first
+    }
+
+    /// The node at `place`, by value.
+    #[inline(always)]
+    pub(crate) fn view(&self, place: u32) -> NodeView<'_> {
+        let record = self.record(place);
+        match record.kind() {
+            KIND_DOCUMENT => NodeView::Document,
+            KIND_ELEMENT => NodeView::Element(NameId(record.a)),
+            KIND_TEXT => NodeView::Text(self.text(record)),
+            KIND_ATTRIBUTE => NodeView::Attribute(NameId(record.a), self.value(record.b)),
+            KIND_NAMESPACE => NodeView::Namespace(
+                PrefixId::to_id(record.a as usize),
+                NamespaceId::to_id(record.b as usize),
+            ),
+            KIND_COMMENT => NodeView::Comment(self.value(record.a)),
+            _ => NodeView::ProcessingInstruction(
+                NameId(record.a),
+                (record.b != NO_DATA).then(|| self.value(record.b)),
+            ),
+        }
+    }
+
     /// The first child at `place`, namespace and attribute nodes included.
     #[inline(always)]
     fn first_child(&self, place: u32) -> Option<u32> {
@@ -889,27 +923,21 @@ pub(crate) fn children_bounds_arm<const SUBSET: u8>(
     }
     let first = place + 1;
     let first_normal = first + record.b;
-    let (head, tail) = match SUBSET {
-        SUBSET_NORMAL => (first_normal, record.end()),
-        SUBSET_ABNORMAL => (first, first_normal.wrapping_sub(1)),
-        SUBSET_ATTRIBUTES => {
-            let mut head = first;
-            while head < first_normal && tree.kind(head) == KIND_NAMESPACE {
-                head += 1;
-            }
-            (head, first_normal.wrapping_sub(1))
-        }
-        _ => (first, record.end()),
+    // the first node of the subset, and the place after its last
+    let (head, past) = match SUBSET {
+        SUBSET_NORMAL => (first_normal, record.end() + 1),
+        SUBSET_ABNORMAL => (first, first_normal),
+        SUBSET_ATTRIBUTES => (
+            first + tree.namespace_count(first, first_normal),
+            first_normal,
+        ),
+        SUBSET_NAMESPACES => (first, first + tree.namespace_count(first, first_normal)),
+        _ => (first, record.end() + 1),
     };
-    let end = if SUBSET == SUBSET_ABNORMAL || SUBSET == SUBSET_ATTRIBUTES {
-        first_normal
-    } else {
-        record.end() + 1
-    };
-    if head >= end {
+    if head >= past {
         return 0;
     }
-    pack(index1_of(head), index1_of(tail))
+    pack(index1_of(head), index1_of(past - 1))
 }
 
 /// Where a walk along siblings from a node ends, among the nodes of its
@@ -1113,6 +1141,152 @@ pub(crate) fn parsed_tree_arm(registry: &Registry, key: u32) -> ParsedTree {
     registry.tree(key).parsed_tree(key)
 }
 
+/// What [`view_arm`] gives: a node by value, in a type of its own, which is
+/// the only one to be written through memory.
+pub(crate) struct ArmView<'a> {
+    kind: u32,
+    a: u32,
+    b: u32,
+    text: &'a str,
+}
+
+impl<'a> ArmView<'a> {
+    /// The node as a [`NodeView`].
+    #[inline(always)]
+    pub(crate) fn into_view(self) -> NodeView<'a> {
+        let ArmView { kind, a, b, text } = self;
+        match kind {
+            KIND_DOCUMENT => NodeView::Document,
+            KIND_ELEMENT => NodeView::Element(NameId(a)),
+            KIND_TEXT => NodeView::Text(text),
+            KIND_ATTRIBUTE => NodeView::Attribute(NameId(a), text),
+            KIND_NAMESPACE => {
+                NodeView::Namespace(PrefixId::to_id(a as usize), NamespaceId::to_id(b as usize))
+            }
+            KIND_COMMENT => NodeView::Comment(text),
+            _ => NodeView::ProcessingInstruction(NameId(a), (b != NO_DATA).then_some(text)),
+        }
+    }
+}
+
+/// A node by value.
+#[cold]
+#[inline(never)]
+pub(crate) fn view_arm(registry: &Registry, key: u32, index1: u32) -> ArmView<'_> {
+    arm_called!();
+    let tree = registry.tree(key);
+    let record = tree.record(place_of(index1));
+    let (a, b) = (record.a, record.b);
+    let kind = record.kind();
+    let text = match kind {
+        KIND_TEXT => tree.text(record),
+        KIND_ATTRIBUTE => tree.value(b),
+        KIND_COMMENT => tree.value(a),
+        KIND_PROCESSING_INSTRUCTION if b != NO_DATA => tree.value(b),
+        _ => "",
+    };
+    ArmView { kind, a, b, text }
+}
+
+/// The type of a node.
+#[cold]
+#[inline(never)]
+pub(crate) fn value_type_arm(registry: &Registry, key: u32, index1: u32) -> ValueType {
+    arm_called!();
+    match registry.tree(key).kind(place_of(index1)) {
+        KIND_DOCUMENT => ValueType::Document,
+        KIND_ELEMENT => ValueType::Element,
+        KIND_TEXT => ValueType::Text,
+        KIND_ATTRIBUTE => ValueType::Attribute,
+        KIND_NAMESPACE => ValueType::Namespace,
+        KIND_COMMENT => ValueType::Comment,
+        _ => ValueType::ProcessingInstruction,
+    }
+}
+
+/// The text of a text node.
+#[cold]
+#[inline(never)]
+pub(crate) fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
+    arm_called!();
+    let tree = registry.tree(key);
+    let record = tree.record(place_of(index1));
+    (record.kind() == KIND_TEXT).then(|| tree.text(record))
+}
+
+/// The text of a comment.
+#[cold]
+#[inline(never)]
+pub(crate) fn comment_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
+    arm_called!();
+    let tree = registry.tree(key);
+    let record = tree.record(place_of(index1));
+    (record.kind() == KIND_COMMENT).then(|| tree.value(record.a))
+}
+
+/// The name of an element.
+#[cold]
+#[inline(never)]
+pub(crate) fn element_name_arm(registry: &Registry, key: u32, index1: u32) -> Option<NameId> {
+    arm_called!();
+    let record = registry.tree(key).record(place_of(index1));
+    (record.kind() == KIND_ELEMENT).then_some(NameId(record.a))
+}
+
+/// The name of an element or an attribute, or the target of a processing
+/// instruction.
+#[cold]
+#[inline(never)]
+pub(crate) fn node_name_arm(registry: &Registry, key: u32, index1: u32) -> Option<NameId> {
+    arm_called!();
+    let record = registry.tree(key).record(place_of(index1));
+    matches!(
+        record.kind(),
+        KIND_ELEMENT | KIND_ATTRIBUTE | KIND_PROCESSING_INSTRUCTION
+    )
+    .then_some(NameId(record.a))
+}
+
+/// A namespace node.
+#[cold]
+#[inline(never)]
+pub(crate) fn namespace_arm(registry: &Registry, key: u32, index1: u32) -> Option<Namespace> {
+    arm_called!();
+    match registry.tree(key).view(place_of(index1)) {
+        NodeView::Namespace(prefix_id, namespace_id) => Some(Namespace {
+            prefix_id,
+            namespace_id,
+        }),
+        _ => None,
+    }
+}
+
+/// An attribute node: its name and value.
+#[cold]
+#[inline(never)]
+pub(crate) fn attribute_arm(registry: &Registry, key: u32, index1: u32) -> Option<(NameId, &str)> {
+    arm_called!();
+    match registry.tree(key).view(place_of(index1)) {
+        NodeView::Attribute(name_id, value) => Some((name_id, value)),
+        _ => None,
+    }
+}
+
+/// A processing instruction: its target and data.
+#[cold]
+#[inline(never)]
+pub(crate) fn processing_instruction_arm(
+    registry: &Registry,
+    key: u32,
+    index1: u32,
+) -> Option<(NameId, Option<&str>)> {
+    arm_called!();
+    match registry.tree(key).view(place_of(index1)) {
+        NodeView::ProcessingInstruction(target, data) => Some((target, data)),
+        _ => None,
+    }
+}
+
 #[inline(always)]
 const fn pack(low: u32, high: u32) -> u64 {
     low as u64 | (high as u64) << 32
@@ -1247,73 +1421,10 @@ pub(crate) fn node_or_none(index1: u32, key: u32) -> Option<NodeId> {
     (index1 != 0).then(|| NodeId::compact(index1, key))
 }
 
-// ---------------------------------------------------------------------------
-// Reads by value for the tests of this crate and for measurements, until the
-// public reads serve a node of a compact tree.
-
-/// A read of a node by value, through the arms where it has no slot.
-#[cfg(any(test, feature = "compact-reads"))]
-#[cold]
-#[inline(never)]
-fn view_arm<'a>(registry: &'a Registry, key: u32, index1: u32) -> NodeView<'a> {
-    arm_called!();
-    let tree = registry.tree(key);
-    let record = tree.record(place_of(index1));
-    match record.kind() {
-        KIND_DOCUMENT => NodeView::Document,
-        KIND_ELEMENT => NodeView::Element(NameId(record.a)),
-        KIND_TEXT => NodeView::Text(tree.text(record)),
-        KIND_ATTRIBUTE => NodeView::Attribute(NameId(record.a), tree.value(record.b)),
-        KIND_NAMESPACE => NodeView::Namespace(
-            PrefixId::to_id(record.a as usize),
-            NamespaceId::to_id(record.b as usize),
-        ),
-        KIND_COMMENT => NodeView::Comment(tree.value(record.a)),
-        _ => NodeView::ProcessingInstruction(
-            NameId(record.a),
-            (record.b != NO_DATA).then(|| tree.value(record.b)),
-        ),
-    }
-}
-
-/// The text of a text node, through the arms where it has no slot.
-#[cfg(any(test, feature = "compact-reads"))]
-#[cold]
-#[inline(never)]
-fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
-    arm_called!();
-    let tree = registry.tree(key);
-    let record = tree.record(place_of(index1));
-    (record.kind() == KIND_TEXT).then(|| tree.text(record))
-}
-
-#[cfg(any(test, feature = "compact-reads"))]
-impl Xot {
-    /// What [`Xot::view`] gives for a node with a slot, and the same for a
-    /// node of a compact tree, through the arms.
-    #[inline]
-    pub fn view_any(&self, node: Node) -> NodeView<'_> {
-        let node_id = node.get();
-        match self.arena.try_get(node_id) {
-            Some(value) => value.view(),
-            None => view_arm(self.arena.compact(), node_id.generation(), node_id.index1()),
-        }
-    }
-
-    /// What [`Xot::text_str`] gives for a node with a slot, and the same for
-    /// a node of a compact tree, through the arms.
-    #[inline]
-    pub fn text_str_any(&self, node: Node) -> Option<&str> {
-        let node_id = node.get();
-        match self.arena.try_get(node_id) {
-            Some(Value::Text(text)) => Some(text.get()),
-            Some(_) => None,
-            None => text_arm(self.arena.compact(), node_id.generation(), node_id.index1()),
-        }
-    }
-
+/// The calls of the arms so far on this thread.
+#[cfg(feature = "compact-arm-count")]
+impl crate::Xot {
     /// The calls of the arms so far on this thread.
-    #[cfg(feature = "compact-arm-count")]
     pub fn compact_arm_calls() -> u64 {
         ARM_CALLS.with(|calls| calls.get())
     }

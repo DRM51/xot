@@ -8,10 +8,12 @@ use crate::output::{self, Normalizer};
 use crate::parse::is_allowed_declaration;
 use crate::xmlname::NameStrInfo;
 use crate::xotdata::{Node, Xot, XMLNS_NAMESPACE};
-use crate::Value;
+use crate::NodeView;
 
 use super::escape::{self, first_not_xml_char};
-use super::{output_walk, NameScope, Output, Pretty, TokenSerializeParameters};
+use super::{
+    compact_output_walk, output_walk, NameScope, Output, Pretty, TokenSerializeParameters,
+};
 
 /// Renders XML tokens, one at a time, into a string that the caller gives.
 ///
@@ -775,9 +777,9 @@ pub(crate) fn write_xml<N: Normalizer>(
     if let Some(doctype) = parameters.doctype {
         // if we are in a document node, we look for the document_element,
         // otherwise we take the current element, if possible
-        let node = match xot.value(node) {
-            Value::Document => xot.document_element(node)?,
-            Value::Element(_) => node,
+        let node = match xot.view(node) {
+            NodeView::Document => xot.document_element(node)?,
+            NodeView::Element(_) => node,
             _ => return Err(Error::NotElement(node)),
         };
         // now take the full name of the element; we can unwrap as we
@@ -786,8 +788,7 @@ pub(crate) fn write_xml<N: Normalizer>(
         let name = name.full_name();
         doctype.serialize(name.as_ref(), w)?;
     }
-    let outputs = output_walk(xot, node);
-    let mut renderer = XmlRenderer::new(
+    let renderer = XmlRenderer::new(
         xot,
         node,
         TokenSerializeParameters {
@@ -797,8 +798,40 @@ pub(crate) fn write_xml<N: Normalizer>(
         },
         normalizer,
     );
+    // one test for the whole document
+    if xot.is_compact(node) {
+        return write_compact_xml(xot, parameters.indentation, node, renderer, w);
+    }
+    let outputs = output_walk(xot, node);
+    write_xml_outputs(xot, parameters.indentation, outputs, renderer, w)
+}
+
+/// [`write_xml`] of `node`, a node of a compact tree, in a function of its own:
+/// so the function of a node with a slot has no second copy of the loops.
+#[cold]
+#[inline(never)]
+fn write_compact_xml<'a, N: Normalizer>(
+    xot: &'a Xot,
+    indentation: Option<output::Indentation>,
+    node: Node,
+    renderer: XmlRenderer<'a, N>,
+    w: &mut dyn Write,
+) -> Result<(), Error> {
+    let outputs = compact_output_walk(xot, node);
+    write_xml_outputs(xot, indentation, outputs, renderer, w)
+}
+
+/// Write `outputs` as [`write_xml`] writes them.
+#[inline(always)]
+fn write_xml_outputs<'a, N: Normalizer>(
+    xot: &'a Xot,
+    indentation: Option<output::Indentation>,
+    outputs: impl Iterator<Item = (Node, Output<'a>)>,
+    mut renderer: XmlRenderer<'a, N>,
+    w: &mut dyn Write,
+) -> Result<(), Error> {
     let mut scratch = String::with_capacity(SCRATCH_CAPACITY);
-    if let Some(indentation) = parameters.indentation {
+    if let Some(indentation) = indentation {
         let suppress = indentation.suppress;
         let mut pretty = Pretty::new(xot, |name| suppress.contains(&name), |_| false);
         for (node, output) in outputs {

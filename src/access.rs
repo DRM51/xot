@@ -1,10 +1,12 @@
 use crate::arena::{self, NodeEdge as ArenaNodeEdge, NodeId};
-use crate::compact::{self, SUBSET_ABNORMAL, SUBSET_ALL, SUBSET_ATTRIBUTES, SUBSET_NORMAL};
+use crate::compact::{
+    self, SUBSET_ABNORMAL, SUBSET_ALL, SUBSET_ATTRIBUTES, SUBSET_NAMESPACES, SUBSET_NORMAL,
+};
 use crate::error::Error;
 use crate::levelorder::{level_order_traverse, LevelOrder};
 use crate::nodemap::{Attributes, Namespaces};
 use crate::output::NamespaceDeclarations;
-use crate::xmlvalue::{Value, ValueCategory, ValueType};
+use crate::xmlvalue::{NodeView, Value, ValueCategory, ValueType};
 use crate::xotdata::{Node, Xot};
 use crate::{NameId, NamespaceId, PrefixId, Prefixes};
 
@@ -192,7 +194,7 @@ impl Xot {
             return Err(Error::NotDocument(node));
         }
         for child in self.children(node) {
-            if let Value::Element(_) = self.value(child) {
+            if self.is_element(child) {
                 return Ok(child);
             }
         }
@@ -228,14 +230,14 @@ impl Xot {
 
         let mut element_count = 0;
         for child in self.children(node) {
-            match self.value(child) {
-                Value::Element(_) => element_count += 1,
+            match self.view(child) {
+                NodeView::Element(_) => element_count += 1,
                 // no text nodes at the top level
-                Value::Text(_) => return Err(Error::TextAtTopLevel(child)),
-                Value::Comment(_) | Value::ProcessingInstruction(_) => {
+                NodeView::Text(_) => return Err(Error::TextAtTopLevel(child)),
+                NodeView::Comment(_) | NodeView::ProcessingInstruction(..) => {
                     // these we can have as many as we like
                 }
-                Value::Document | Value::Attribute(_) | Value::Namespace(_) => {
+                NodeView::Document | NodeView::Attribute(..) | NodeView::Namespace(..) => {
                     // these are completely unexpected under any document node
                     return Err(Error::IllegalAtTopLevel(child));
                 }
@@ -262,7 +264,7 @@ impl Xot {
         }
         let mut top = node;
         for ancestor in self.ancestors(node) {
-            if let Value::Element(_) = self.value(ancestor) {
+            if self.is_element(ancestor) {
                 top = ancestor;
             }
         }
@@ -339,6 +341,46 @@ impl Xot {
     #[inline]
     pub(crate) fn all_children(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         self.arena.children(node.get()).map(Node::new)
+    }
+
+    /// The namespace nodes at the start of the children of `node`, each with
+    /// its value if it has one: a node of a compact tree has none.
+    #[inline]
+    pub(crate) fn namespace_children_with_values(
+        &self,
+        node: Node,
+    ) -> impl Iterator<Item = (Node, Option<&Value>)> + '_ {
+        self.arena
+            .children_data::<SUBSET_NAMESPACES>(node.get())
+            .take_while(|&(node_id, value)| {
+                arena::keeps(node_id, value, |value| {
+                    value.value_category() == ValueCategory::Namespace
+                })
+            })
+            .map(|(node_id, value)| (Node::new(node_id), value))
+    }
+
+    /// The attribute nodes after the namespace nodes at the start of the
+    /// children of `node`, each with its value if it has one: a node of a
+    /// compact tree has none.
+    #[inline]
+    pub(crate) fn attribute_children_with_values(
+        &self,
+        node: Node,
+    ) -> impl Iterator<Item = (Node, Option<&Value>)> + '_ {
+        self.arena
+            .children_data::<SUBSET_ATTRIBUTES>(node.get())
+            .skip_while(|&(node_id, value)| {
+                !arena::keeps(node_id, value, |value| {
+                    value.value_category() != ValueCategory::Namespace
+                })
+            })
+            .take_while(|&(node_id, value)| {
+                arena::keeps(node_id, value, |value| {
+                    value.value_category() == ValueCategory::Attribute
+                })
+            })
+            .map(|(node_id, value)| (Node::new(node_id), value))
     }
 
     /// The children with their values, namespace and attribute nodes
@@ -454,19 +496,8 @@ impl Xot {
 
     /// Access the attribute nodes directly.
     pub fn attribute_nodes(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
-        self.arena
-            .children_data::<SUBSET_ATTRIBUTES>(node.get())
-            .skip_while(|&(node_id, value)| {
-                !arena::keeps(node_id, value, |value| {
-                    value.value_category() != ValueCategory::Namespace
-                })
-            })
-            .take_while(|&(node_id, value)| {
-                arena::keeps(node_id, value, |value| {
-                    value.value_category() == ValueCategory::Attribute
-                })
-            })
-            .map(|(node_id, _)| Node::new(node_id))
+        self.attribute_children_with_values(node)
+            .map(|(node, _)| node)
     }
 
     /// Get first child.
@@ -894,6 +925,18 @@ impl Xot {
         }
     }
 
+    /// The edges of [`Xot::traverse`], each with the value of its node if it
+    /// has one: a node of a compact tree has none.
+    #[inline]
+    pub(crate) fn traverse_with_values(
+        &self,
+        node: Node,
+    ) -> impl Iterator<Item = (NodeEdge, Option<&Value>)> + '_ {
+        NormalEdgeOptions {
+            edges: self.arena.traverse_data::<true>(node.get()),
+        }
+    }
+
     /// Traverse nodes, including namespace and attribute nodes.
     #[inline]
     pub fn all_traverse(&self, node: Node) -> impl Iterator<Item = NodeEdge> + '_ {
@@ -1086,6 +1129,28 @@ impl Iterator for NormalEdges<'_> {
 }
 
 impl std::iter::FusedIterator for NormalEdges<'_> {}
+
+/// The edges of [`Xot::traverse_with_values`]: those of [`Xot::traverse`],
+/// each with the value of its node if it has one.
+struct NormalEdgeOptions<'a> {
+    edges: arena::Traverse<'a, Value>,
+}
+
+impl<'a> Iterator for NormalEdgeOptions<'a> {
+    type Item = (NodeEdge, Option<&'a Value>);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<(NodeEdge, Option<&'a Value>)> {
+        loop {
+            let (edge, value) = self.edges.next()?;
+            if arena::keeps(edge.node_id(), value, Value::is_normal) {
+                return Some((node_edge(edge), value));
+            }
+        }
+    }
+}
+
+impl std::iter::FusedIterator for NormalEdgeOptions<'_> {}
 
 /// The edges of [`Xot::traverse_values`]: those of [`Xot::traverse`], each
 /// with the value of its node.

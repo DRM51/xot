@@ -1,4 +1,5 @@
 use crate::access::NodeEdge;
+use crate::compact;
 use crate::xmlvalue::{
     Attribute, AttributeView, Comment, Element, MutableElement, MutableNamespace, Namespace,
     NodeView, ProcessingInstruction, ProcessingInstructionView, Text, Value, ValueType,
@@ -54,12 +55,21 @@ impl Xot {
     /// Note that if you already know the type of a node value or are
     /// only interested in a single type, you can use the convenience
     /// methods like [`Xot::element`].
-    #[inline]
+    #[inline(always)]
     pub fn view(&self, node: Node) -> NodeView<'_> {
-        self.value(node).view()
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(value) => value.view(),
+            // the arm has a type of its own to write to: if it wrote into the
+            // result, a node with a slot would read the result through memory
+            None => compact::view_arm(self.arena.compact(), node_id.generation(), node_id.index1())
+                .into_view(),
+        }
     }
 
-    /// The stored value of this node, for use inside xot.
+    /// The stored value of this node, for use inside xot, where the node is
+    /// not one of a compact tree: such a node has no stored value, and this
+    /// panics.
     #[inline]
     pub(crate) fn value(&self, node_id: Node) -> &Value {
         self.arena.get(node_id.get())
@@ -99,7 +109,15 @@ impl Xot {
     /// Get the [`ValueType`](crate::xmlvalue::ValueType) of a node.
     #[inline]
     pub fn value_type(&self, node: Node) -> ValueType {
-        self.value(node).value_type()
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(value) => value.value_type(),
+            None => compact::value_type_arm(
+                self.arena.compact(),
+                node_id.generation(),
+                node_id.index1(),
+            ),
+        }
     }
 
     /// Return true if node is directly under the document node.
@@ -251,9 +269,11 @@ impl Xot {
     /// ```
     #[inline]
     pub fn text_str(&self, node: Node) -> Option<&str> {
-        match self.value(node) {
-            Value::Text(text) => Some(text.get()),
-            _ => None,
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(Value::Text(text)) => Some(text.get()),
+            Some(_) => None,
+            None => compact::text_arm(self.arena.compact(), node_id.generation(), node_id.index1()),
         }
     }
 
@@ -293,9 +313,9 @@ impl Xot {
     ///
     /// If the node does not exist, then panic.
     pub fn get_element_name(&self, node: Node) -> NameId {
-        match self.value(node) {
-            Value::Element(element) => element.name(),
-            _ => panic!("Node is not an element"),
+        match self.element(node) {
+            Some(element) => element.name(),
+            None => panic!("Node is not an element"),
         }
     }
 
@@ -320,11 +340,18 @@ impl Xot {
     ///
     /// # Ok::<(), xot::Error>(())
     /// ```
-    #[inline]
+    #[inline(always)]
     pub fn element(&self, node: Node) -> Option<Element> {
-        match self.value(node) {
-            Value::Element(element) => Some(*element),
-            _ => None,
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(Value::Element(element)) => Some(*element),
+            Some(_) => None,
+            None => compact::element_name_arm(
+                self.arena.compact(),
+                node_id.generation(),
+                node_id.index1(),
+            )
+            .map(Element::new),
         }
     }
 
@@ -443,9 +470,13 @@ impl Xot {
     /// If this node's value is a comment, return the string.
     #[inline]
     pub fn comment_str(&self, node: Node) -> Option<&str> {
-        match self.value(node) {
-            Value::Comment(comment) => Some(comment.get()),
-            _ => None,
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(Value::Comment(comment)) => Some(comment.get()),
+            Some(_) => None,
+            None => {
+                compact::comment_arm(self.arena.compact(), node_id.generation(), node_id.index1())
+            }
         }
     }
 
@@ -479,11 +510,19 @@ impl Xot {
     /// ```
     #[inline]
     pub fn processing_instruction(&self, node: Node) -> Option<ProcessingInstructionView<'_>> {
-        match self.value(node) {
-            Value::ProcessingInstruction(pi) => {
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(Value::ProcessingInstruction(pi)) => {
                 Some(ProcessingInstructionView::new(pi.target(), pi.data()))
             }
-            _ => None,
+            Some(_) => None,
+            // a type of its own for the arm, as in `Xot::view`
+            None => compact::processing_instruction_arm(
+                self.arena.compact(),
+                node_id.generation(),
+                node_id.index1(),
+            )
+            .map(|(target, data)| ProcessingInstructionView::new(target, data)),
         }
     }
 
@@ -505,9 +544,13 @@ impl Xot {
     /// use [`Xot::namespace_node_mut()`].
     #[inline]
     pub fn namespace_node(&self, node: Node) -> Option<Namespace> {
-        match self.value(node) {
-            Value::Namespace(namespace) => Some(*namespace),
-            _ => None,
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(Value::Namespace(namespace)) => Some(*namespace),
+            Some(_) => None,
+            None => {
+                compact::namespace_arm(self.arena.compact(), node_id.generation(), node_id.index1())
+            }
         }
     }
 
@@ -543,11 +586,17 @@ impl Xot {
     /// ```
     #[inline]
     pub fn attribute_node(&self, node: Node) -> Option<AttributeView<'_>> {
-        match self.value(node) {
-            Value::Attribute(attribute) => {
+        let node_id = node.get();
+        match self.arena.try_get(node_id) {
+            Some(Value::Attribute(attribute)) => {
                 Some(AttributeView::new(attribute.name(), attribute.value()))
             }
-            _ => None,
+            Some(_) => None,
+            // a type of its own for the arm, as in `Xot::view`
+            None => {
+                compact::attribute_arm(self.arena.compact(), node_id.generation(), node_id.index1())
+                    .map(|(name, value)| AttributeView::new(name, value))
+            }
         }
     }
 
@@ -580,7 +629,10 @@ impl Xot {
     /// This is defined by the `string-value` property in
     /// <https://www.w3.org/TR/xpath-datamodel-31>
     pub fn string_value(&self, node: Node) -> String {
-        match self.value(node) {
+        let Some(value) = self.arena.try_get(node.get()) else {
+            return self.compact_string_value(node);
+        };
+        match value {
             Value::Document | Value::Element(_) => descendants_to_string(self, node),
             Value::Text(text) => text.get().to_string(),
             Value::ProcessingInstruction(pi) => pi.data().unwrap_or("").to_string(),
@@ -590,6 +642,20 @@ impl Xot {
                 let namespace_id = namespace.namespace();
                 self.namespace_str(namespace_id).to_string()
             }
+        }
+    }
+
+    /// [`Xot::string_value`] of a node of a compact tree.
+    #[cold]
+    #[inline(never)]
+    fn compact_string_value(&self, node: Node) -> String {
+        match self.view(node) {
+            NodeView::Document | NodeView::Element(_) => descendants_to_string(self, node),
+            NodeView::Text(text) | NodeView::Comment(text) | NodeView::Attribute(_, text) => {
+                text.to_string()
+            }
+            NodeView::ProcessingInstruction(_, data) => data.unwrap_or("").to_string(),
+            NodeView::Namespace(_, namespace_id) => self.namespace_str(namespace_id).to_string(),
         }
     }
 
@@ -705,8 +771,8 @@ impl Xot {
         // processing instruction or a comment, though for elements, we want to
         // compare the structure and filter comments and processing
         // instructions out.
-        use Value::*;
-        match (self.value(a), self.value(b)) {
+        use NodeView::*;
+        match (self.view(a), self.view(b)) {
             (Element(_), Element(_)) | (Document, Document) => self.advanced_deep_equal(
                 a,
                 b,
@@ -740,10 +806,10 @@ impl Xot {
         F: Fn(Node) -> bool,
         C: Fn(&str, &str) -> bool,
     {
-        // the edges of `Xot::traverse`, each with the value of its node,
-        // which the comparison of two starts takes
-        let mut edges_a = self.traverse_values(a);
-        let mut edges_b = self.traverse_values(b);
+        // the edges of `Xot::traverse`, each with the value of its node if
+        // it has one, which the comparison of two starts takes
+        let mut edges_a = self.traverse_with_values(a);
+        let mut edges_b = self.traverse_with_values(b);
         // the pairs that `zip` of the two traversals with the filter gives,
         // in a loop of its own, so that the steps of both are taken in it
         while let Some(edge_a) = next_passing(&mut edges_a, &filter) {
@@ -752,7 +818,9 @@ impl Xot {
             };
             match (edge_a, edge_b) {
                 ((NodeEdge::Start(a), a_value), (NodeEdge::Start(b), b_value)) => {
-                    if !self.advanced_compare_values(a, a_value, b, b_value, &text_compare) {
+                    let a_view = a_value.map_or_else(|| self.view(a), Value::view);
+                    let b_view = b_value.map_or_else(|| self.view(b), Value::view);
+                    if !self.advanced_compare_values(a, a_view, b, b_view, &text_compare) {
                         return false;
                     }
                 }
@@ -778,7 +846,7 @@ impl Xot {
     where
         C: Fn(&str, &str) -> bool,
     {
-        self.advanced_compare_values(a, self.value(a), b, self.value(b), text_compare)
+        self.advanced_compare_values(a, self.view(a), b, self.view(b), text_compare)
     }
 
     /// [`Xot::advanced_compare_value`] of `a` and `b`, whose values are
@@ -787,37 +855,39 @@ impl Xot {
     fn advanced_compare_values<C>(
         &self,
         a: Node,
-        a_value: &Value,
+        a_value: NodeView<'_>,
         b: Node,
-        b_value: &Value,
+        b_value: NodeView<'_>,
         text_compare: C,
     ) -> bool
     where
         C: Fn(&str, &str) -> bool,
     {
         match (a_value, b_value) {
-            (Value::Document, Value::Document) => true,
-            (Value::Element(a_element), Value::Element(b_element)) => {
-                a_element.name() == b_element.name()
-                    && self.advanced_compare_attributes(a, b, text_compare)
+            (NodeView::Document, NodeView::Document) => true,
+            (NodeView::Element(a_name), NodeView::Element(b_name)) => {
+                a_name == b_name && self.advanced_compare_attributes(a, b, text_compare)
             }
-            (Value::Text(a), Value::Text(b)) => text_compare(a.get(), b.get()),
-            (Value::Comment(a), Value::Comment(b)) => a.get() == b.get(),
-            (Value::ProcessingInstruction(a), Value::ProcessingInstruction(b)) => {
-                if a.target() != b.target() {
+            (NodeView::Text(a), NodeView::Text(b)) => text_compare(a, b),
+            (NodeView::Comment(a), NodeView::Comment(b)) => a == b,
+            (
+                NodeView::ProcessingInstruction(a_target, a_data),
+                NodeView::ProcessingInstruction(b_target, b_data),
+            ) => {
+                if a_target != b_target {
                     return false;
                 }
-                match (a.data(), b.data()) {
+                match (a_data, b_data) {
                     (Some(a_content), Some(b_content)) => text_compare(a_content, b_content),
                     (None, None) => true,
                     _ => false,
                 }
             }
-            (Value::Attribute(a), Value::Attribute(b)) => {
-                a.name() == b.name() && text_compare(a.value(), b.value())
+            (NodeView::Attribute(a_name, a_value), NodeView::Attribute(b_name, b_value)) => {
+                a_name == b_name && text_compare(a_value, b_value)
             }
-            (Value::Namespace(a), Value::Namespace(b)) => {
-                a.prefix() == b.prefix() && a.namespace() == b.namespace()
+            (NodeView::Namespace(a_prefix, a_id), NodeView::Namespace(b_prefix, b_id)) => {
+                a_prefix == b_prefix && a_id == b_id
             }
             _ => false,
         }
@@ -916,9 +986,9 @@ fn descendants_to_string(xot: &Xot, node: Node) -> String {
 /// The next edge of `edges` whose node passes `filter`, with its value.
 #[inline(always)]
 fn next_passing<'a>(
-    edges: &mut impl Iterator<Item = (NodeEdge, &'a Value)>,
+    edges: &mut impl Iterator<Item = (NodeEdge, Option<&'a Value>)>,
     filter: &impl Fn(Node) -> bool,
-) -> Option<(NodeEdge, &'a Value)> {
+) -> Option<(NodeEdge, Option<&'a Value>)> {
     loop {
         let (edge, value) = edges.next()?;
         let (NodeEdge::Start(node) | NodeEdge::End(node)) = edge;
