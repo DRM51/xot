@@ -31,6 +31,10 @@ pub struct ParsedTree {
     first: NonZeroU32,
     /// The position plus one of the slot of the last node of the tree.
     last: u32,
+    /// The key of a compact tree, which is the generation of each of its
+    /// nodes; 0 for another tree, whose nodes have the generation 0. The other
+    /// two members are the same for each compact tree of the same size.
+    key: u32,
 }
 
 impl ParsedTree {
@@ -39,7 +43,20 @@ impl ParsedTree {
     #[inline]
     pub(crate) fn new(first: NonZeroU32, last: u32) -> Self {
         debug_assert!(first.get() <= last);
-        ParsedTree { first, last }
+        ParsedTree {
+            first,
+            last,
+            key: 0,
+        }
+    }
+
+    /// The compact tree with `key`, with its nodes at the positions plus one
+    /// from `first`, which is not 0, to `last`.
+    #[inline]
+    pub(crate) fn compact(first: u32, last: u32, key: u32) -> Self {
+        let first = NonZeroU32::new(first).expect("a compact node has a position");
+        debug_assert!(first.get() <= last);
+        ParsedTree { first, last, key }
     }
 
     /// The position plus one of the slot of the root.
@@ -63,7 +80,7 @@ impl ParsedTree {
     /// The root of the tree: the document node that the parse gave.
     #[inline]
     pub fn root(self) -> Node {
-        Node::new(NodeId::first_in(self.first))
+        Node::new(NodeId::of_tree(self.first, self.key))
     }
 
     /// How many nodes the parse made for the tree, the root included.
@@ -79,7 +96,7 @@ impl ParsedTree {
     pub fn index(self, node: Node) -> Option<usize> {
         let id = node.get();
         let index1 = id.index1();
-        if id.generation() == 0 && self.contains(index1) {
+        if id.generation() == self.key && self.contains(index1) {
             Some((index1 - self.first.get()) as usize)
         } else {
             None
@@ -93,7 +110,7 @@ impl ParsedTree {
         let index = u32::try_from(index).ok()?;
         let index1 = self.first.checked_add(index)?;
         if index1.get() <= self.last {
-            Some(Node::new(NodeId::first_in(index1)))
+            Some(Node::new(NodeId::of_tree(index1, self.key)))
         } else {
             None
         }

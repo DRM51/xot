@@ -450,7 +450,7 @@ fn chunks_hold_two_to_the_sixteen_slots_and_never_move() {
     };
     // the first chunk grows like a Vec
     assert_eq!(arena.chunks.len(), 1);
-    assert!(arena.chunks[0].capacity() < CHUNK_LEN);
+    assert!(arena.chunks[0].slots.capacity() < CHUNK_LEN);
     let mut parents = vec![root];
     let mut pairs = vec![root];
     for value in 1..70_000u32 {
@@ -467,10 +467,10 @@ fn chunks_hold_two_to_the_sixteen_slots_and_never_move() {
         pairs.push(node);
     }
     assert_eq!(arena.chunks.len(), 2);
-    assert_eq!(arena.chunks[0].len(), CHUNK_LEN);
-    assert_eq!(arena.chunks[0].capacity(), CHUNK_LEN);
-    assert_eq!(arena.chunks[1].len(), 70_000 - CHUNK_LEN);
-    assert_eq!(arena.chunks[1].capacity(), CHUNK_LEN);
+    assert_eq!(arena.chunks[0].slots.len(), CHUNK_LEN);
+    assert_eq!(arena.chunks[0].slots.capacity(), CHUNK_LEN);
+    assert_eq!(arena.chunks[1].slots.len(), 70_000 - CHUNK_LEN);
+    assert_eq!(arena.chunks[1].slots.capacity(), CHUNK_LEN);
     // nodes on both sides of the chunk boundary, as indextree has them
     for pair in pairs.iter().skip(CHUNK_LEN - 100).take(200) {
         assert_eq!(it_read(&it, pair.it), my_read(&arena, pair.my));
@@ -497,16 +497,16 @@ fn chunks_hold_two_to_the_sixteen_slots_and_never_move() {
         assert_eq!(node.is_removed(), arena.slot(position as u32 + 1).is_free());
     }
     // a later chunk is made with room for all its slots and does not move
-    let start = arena.chunks[1].as_ptr();
+    let start = arena.chunks[1].slots.as_ptr();
     while arena.len as usize != 2 * CHUNK_LEN {
         arena.new_node(0);
     }
-    assert_eq!(arena.chunks[1].len(), CHUNK_LEN);
-    assert_eq!(arena.chunks[1].as_ptr(), start);
+    assert_eq!(arena.chunks[1].slots.len(), CHUNK_LEN);
+    assert_eq!(arena.chunks[1].slots.as_ptr(), start);
     arena.new_node(0);
     assert_eq!(arena.chunks.len(), 3);
-    assert_eq!(arena.chunks[1].as_ptr(), start);
-    assert_eq!(arena.chunks[2].capacity(), CHUNK_LEN);
+    assert_eq!(arena.chunks[1].slots.as_ptr(), start);
+    assert_eq!(arena.chunks[2].slots.capacity(), CHUNK_LEN);
 }
 
 #[test]
@@ -521,10 +521,10 @@ fn a_clone_keeps_the_room_of_each_chunk() {
     arena.remove(removed);
     let mut copy = arena.clone();
     for (original, copy) in arena.chunks.iter().zip(copy.chunks.iter()) {
-        assert_eq!(original.len(), copy.len());
-        assert_eq!(original.capacity(), copy.capacity());
+        assert_eq!(original.slots.len(), copy.slots.len());
+        assert_eq!(original.slots.capacity(), copy.slots.capacity());
     }
-    assert_eq!(copy.chunks[1].capacity(), CHUNK_LEN);
+    assert_eq!(copy.chunks[1].slots.capacity(), CHUNK_LEN);
     assert_eq!(
         copy.children(root).collect::<Vec<_>>(),
         arena.children(root).collect::<Vec<_>>()
@@ -535,14 +535,14 @@ fn a_clone_keeps_the_room_of_each_chunk() {
     );
     // the copy takes the removed slot first, then fills its partly filled
     // chunk without moving it
-    let start = copy.chunks[1].as_ptr();
+    let start = copy.chunks[1].slots.as_ptr();
     let again = copy.new_node(1);
     assert_eq!(my_key(again), (removed.index1.get(), 1));
     for value in 0..1000 {
         let node = copy.new_node(value);
         copy.checked_append(root, node).unwrap();
     }
-    assert_eq!(copy.chunks[1].as_ptr(), start);
+    assert_eq!(copy.chunks[1].slots.as_ptr(), start);
     // the original does not change
     assert!(arena.is_removed(removed));
     assert_eq!(arena.children(root).count(), 69_998);
@@ -620,7 +620,9 @@ fn compact_positions_begin_at_2_to_the_31() {
 fn an_arena_holds_at_most_2_to_the_31_slots() {
     // an arena that looks full; its chunks take no room, as they hold nothing
     let mut arena = Arena::<u32>::new();
-    arena.chunks = (0..MAX_CHUNKS).map(|_| Vec::new()).collect();
+    arena.chunks = (0..MAX_CHUNKS)
+        .map(|_| Chunk { slots: Vec::new() })
+        .collect();
     arena.len = (1u32 << 31) - 1;
     // the last slot: its handle is not compact
     let last = arena.new_node(1);
@@ -902,7 +904,7 @@ fn following_gives_the_nodes_that_the_fields_lead_to() {
         // every handle: live, removed, and removed with its slot taken again
         for &node in &made {
             let following: Vec<(NodeId, Option<u32>)> = arena
-                .following(node)
+                .following::<false>(node)
                 .map(|(node_id, data)| (node_id, data.copied()))
                 .collect();
             assert_eq!(following, following_by_fields(&arena, node));
@@ -965,7 +967,7 @@ fn reverse_preorder_gives_the_nodes_that_the_fields_lead_to() {
         // every handle: live, removed, and removed with its slot taken again
         for &node in &made {
             let nodes: Vec<(NodeId, Option<u32>)> = arena
-                .reverse_preorder(node)
+                .reverse_preorder::<false>(node)
                 .map(|(node_id, data)| (node_id, data.copied()))
                 .collect();
             assert_eq!(nodes, reverse_preorder_by_fields(&arena, node));
@@ -1019,7 +1021,7 @@ fn traversals_from_current_and_other_roots_agree_with_their_steps() {
             }
         }
         for &node in &made {
-            let steps = edge_steps(&mut arena.traverse_data(node));
+            let steps = edge_steps(&mut arena.traverse_data::<false>(node));
             assert_eq!(steps, stepped(&arena, node));
             let fold = |edges: Traverse<'_, u32>, steps: Vec<_>| {
                 edges.fold(steps, |mut steps, (edge, data)| {
@@ -1031,15 +1033,15 @@ fn traversals_from_current_and_other_roots_agree_with_their_steps() {
                     steps
                 })
             };
-            assert_eq!(fold(arena.traverse_data(node), Vec::new()), steps);
+            assert_eq!(fold(arena.traverse_data::<false>(node), Vec::new()), steps);
             for taken in 1..steps.len().min(6) {
-                let mut edges = arena.traverse_data(node);
+                let mut edges = arena.traverse_data::<false>(node);
                 let first = edge_steps(&mut edges.by_ref().take(taken));
                 assert_eq!(fold(edges, first), steps);
             }
             // the nodes of the start edges
             let descendants: Vec<(NodeId, Option<u32>)> = arena
-                .descendants_data(node)
+                .descendants_data::<false>(node)
                 .map(|(node_id, data)| (node_id, data.copied()))
                 .collect();
             let starts: Vec<(NodeId, Option<u32>)> = steps
@@ -1138,7 +1140,7 @@ fn get_pair_mut_gives_the_data_of_two_slots() {
 /// children, as slot positions plus one.
 fn check_find_child(arena: &Arena<u32>, node: NodeId, rng: &mut Rng, each: bool) -> Vec<u32> {
     let expected: Vec<((u32, u32), u32)> = arena
-        .children_data(node)
+        .children_data::<{ crate::compact::SUBSET_ALL }>(node)
         .map(|(child, data)| (my_key(child), *live(data)))
         .collect();
     let mut visited = Vec::new();
@@ -1737,7 +1739,7 @@ impl Sequence {
             }
             let x = it_keys(it_reverse_preorder(it, a).take(bound));
             let y = my_keys(
-                my.reverse_preorder(b)
+                my.reverse_preorder::<false>(b)
                     .map(|(node_id, _)| node_id)
                     .take(bound),
             );
@@ -1758,7 +1760,7 @@ impl Sequence {
                     .collect::<Vec<_>>()
             });
             let y = catch(|| {
-                my.children_data(b)
+                my.children_data::<{ crate::compact::SUBSET_ALL }>(b)
                     .take(bound)
                     .map(|(child, data)| (my_key(child), *live(data)))
                     .collect::<Vec<_>>()

@@ -1,4 +1,5 @@
 use crate::arena::{self, NodeEdge as ArenaNodeEdge, NodeId};
+use crate::compact::{SUBSET_ABNORMAL, SUBSET_ALL, SUBSET_ATTRIBUTES, SUBSET_NORMAL};
 use crate::error::Error;
 use crate::levelorder::{level_order_traverse, LevelOrder};
 use crate::nodemap::{Attributes, Namespaces};
@@ -334,23 +335,25 @@ impl Xot {
         node: Node,
     ) -> impl Iterator<Item = (Node, &Value)> + '_ {
         self.arena
-            .children_data(node.get())
+            .children_data::<SUBSET_ALL>(node.get())
             .map(|(node_id, value)| (Node::new(node_id), arena::live(value)))
     }
 
     #[inline]
     pub(crate) fn abnormal_children(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         self.arena
-            .children_data(node.get())
-            .take_while(|(_, value)| !arena::live(*value).is_normal())
+            .children_data::<SUBSET_ABNORMAL>(node.get())
+            .take_while(|&(node_id, value)| {
+                arena::keeps(node_id, value, |value| !value.is_normal())
+            })
             .map(|(node_id, _)| Node::new(node_id))
     }
 
     #[inline]
     pub(crate) fn normal_children(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         self.arena
-            .children_data(node.get())
-            .skip_while(|(_, value)| !arena::live(*value).is_normal())
+            .children_data::<SUBSET_NORMAL>(node.get())
+            .skip_while(|&(node_id, value)| !arena::keeps(node_id, value, Value::is_normal))
             .map(|(node_id, _)| Node::new(node_id))
     }
 
@@ -436,10 +439,19 @@ impl Xot {
 
     /// Access the attribute nodes directly.
     pub fn attribute_nodes(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
-        self.all_children_values(node)
-            .skip_while(|(_, value)| value.value_category() == ValueCategory::Namespace)
-            .take_while(|(_, value)| value.value_category() == ValueCategory::Attribute)
-            .map(|(node, _)| node)
+        self.arena
+            .children_data::<SUBSET_ATTRIBUTES>(node.get())
+            .skip_while(|&(node_id, value)| {
+                !arena::keeps(node_id, value, |value| {
+                    value.value_category() != ValueCategory::Namespace
+                })
+            })
+            .take_while(|&(node_id, value)| {
+                arena::keeps(node_id, value, |value| {
+                    value.value_category() == ValueCategory::Attribute
+                })
+            })
+            .map(|(node_id, _)| Node::new(node_id))
     }
 
     /// Get first child.
@@ -459,13 +471,9 @@ impl Xot {
     pub fn first_child(&self, node: Node) -> Option<Node> {
         // the first of `normal_children`, in a loop of its own so that the
         // walk keeps its place in registers
-        let mut children = self.arena.children_data(node.get());
-        loop {
-            let (node_id, value) = children.next()?;
-            if arena::live(value).is_normal() {
-                return Some(Node::new(node_id));
-            }
-        }
+        self.arena
+            .first_child_where(node.get(), Value::is_normal)
+            .map(Node::new)
     }
 
     /// Get last child.
@@ -473,12 +481,9 @@ impl Xot {
     /// Returns [`None`] if there are no children.
     #[inline]
     pub fn last_child(&self, node: Node) -> Option<Node> {
-        let last_child = self.arena.last_child(node.get())?;
-        if self.arena.get(last_child).is_normal() {
-            Some(Node::new(last_child))
-        } else {
-            None
-        }
+        self.arena
+            .last_child_where(node.get(), Value::is_normal)
+            .map(Node::new)
     }
 
     /// Get next sibling.
@@ -500,7 +505,10 @@ impl Xot {
     /// ```
     #[inline]
     pub fn next_sibling(&self, node: Node) -> Option<Node> {
-        let (value, next_sibling) = self.arena.get_with_next_sibling(node.get());
+        let (value, next_sibling) = match self.arena.get_with_next_sibling(node.get()) {
+            Ok(found) => found,
+            Err(next_sibling) => return next_sibling.map(Node::new),
+        };
         let (next_sibling, next_value) = next_sibling?;
         if value.value_category() != next_value.value_category() {
             return None;
@@ -513,7 +521,10 @@ impl Xot {
     /// Returns [`None`] if there is no previous sibling.
     #[inline]
     pub fn previous_sibling(&self, node: Node) -> Option<Node> {
-        let (value, previous_sibling) = self.arena.get_with_previous_sibling(node.get());
+        let (value, previous_sibling) = match self.arena.get_with_previous_sibling(node.get()) {
+            Ok(found) => found,
+            Err(previous_sibling) => return previous_sibling.map(Node::new),
+        };
         let (previous_sibling, previous_value) = previous_sibling?;
         if value.value_category() != previous_value.value_category() {
             return None;
@@ -606,7 +617,11 @@ impl Xot {
         let mut next = self.arena.last_child(node.get());
         std::iter::from_fn(move || {
             let current = next?;
-            if !self.arena.get(current).is_normal() {
+            let normal = match self.arena.try_get(current) {
+                Some(value) => value.is_normal(),
+                None => self.arena.compact_is_normal(current),
+            };
+            if !normal {
                 next = None;
                 return None;
             }
@@ -617,7 +632,22 @@ impl Xot {
 
     #[inline]
     fn category_filter(&self, category: ValueCategory) -> impl Fn(&NodeId) -> bool + '_ {
-        move |node_id| self.arena.get(*node_id).value_category() == category
+        // a walk along the siblings of a node of a compact tree gives only
+        // those of its category
+        move |node_id| match self.arena.try_get(*node_id) {
+            Some(value) => value.value_category() == category,
+            None => true,
+        }
+    }
+
+    /// The category of a node to filter a walk along its siblings by; none
+    /// is needed for a node of a compact tree.
+    #[inline]
+    fn sibling_category(&self, node: Node) -> ValueCategory {
+        match self.arena.try_get(node.get()) {
+            Some(value) => value.value_category(),
+            None => ValueCategory::Normal,
+        }
     }
 
     /// Iterator over of the descendants of this node,
@@ -638,7 +668,7 @@ impl Xot {
     #[inline]
     pub fn descendants(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         NormalDescendants {
-            nodes: self.arena.descendants_data(node.get()),
+            nodes: self.arena.descendants_data::<true>(node.get()),
         }
     }
 
@@ -650,7 +680,7 @@ impl Xot {
     #[inline]
     pub fn all_descendants(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         AllDescendants {
-            nodes: self.arena.descendants_data(node.get()),
+            nodes: self.arena.descendants_data::<false>(node.get()),
         }
     }
 
@@ -664,8 +694,8 @@ impl Xot {
     /// Namespace and attribute nodes are not included in the traversal.
     pub fn reverse_preorder(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         self.arena
-            .reverse_preorder(node.get())
-            .filter(|(_, value)| arena::live(*value).is_normal())
+            .reverse_preorder::<true>(node.get())
+            .filter(|&(node_id, value)| arena::keeps(node_id, value, Value::is_normal))
             .map(|(node_id, _)| Node::new(node_id))
     }
 
@@ -675,7 +705,7 @@ impl Xot {
     /// attribute nodes too.
     pub fn all_reverse_preorder(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         self.arena
-            .reverse_preorder(node.get())
+            .reverse_preorder::<false>(node.get())
             .map(|(node_id, _)| Node::new(node_id))
     }
 
@@ -698,7 +728,7 @@ impl Xot {
     /// ```
     #[inline]
     pub fn following_siblings(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
-        let current_category = self.arena.get(node.get()).value_category();
+        let current_category = self.sibling_category(node);
         self.arena
             .following_siblings(node.get())
             .filter(self.category_filter(current_category))
@@ -708,7 +738,7 @@ impl Xot {
     /// Iterator over the preceding siblings of this node.
     #[inline]
     pub fn preceding_siblings(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
-        let current_category = self.arena.get(node.get()).value_category();
+        let current_category = self.sibling_category(node);
         self.arena
             .preceding_siblings(node.get())
             .filter(self.category_filter(current_category))
@@ -739,8 +769,8 @@ impl Xot {
     /// ```
     pub fn following(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         self.arena
-            .following(node.get())
-            .filter(|(_, value)| arena::live(*value).is_normal())
+            .following::<true>(node.get())
+            .filter(|&(node_id, value)| arena::keeps(node_id, value, Value::is_normal))
             .map(|(node_id, _)| Node::new(node_id))
     }
 
@@ -750,7 +780,7 @@ impl Xot {
     /// attribute nodes too.
     pub fn all_following(&self, node: Node) -> impl Iterator<Item = Node> + '_ {
         self.arena
-            .following(node.get())
+            .following::<false>(node.get())
             .map(|(node_id, _)| Node::new(node_id))
     }
 
@@ -833,7 +863,7 @@ impl Xot {
     #[inline]
     pub fn traverse(&self, node: Node) -> impl Iterator<Item = NodeEdge> + '_ {
         NormalEdges {
-            edges: self.arena.traverse_data(node.get()),
+            edges: self.arena.traverse_data::<true>(node.get()),
         }
     }
 
@@ -845,7 +875,7 @@ impl Xot {
         node: Node,
     ) -> impl Iterator<Item = (NodeEdge, &Value)> + '_ {
         NormalEdgeValues {
-            edges: self.arena.traverse_data(node.get()),
+            edges: self.arena.traverse_data::<true>(node.get()),
         }
     }
 
@@ -853,7 +883,7 @@ impl Xot {
     #[inline]
     pub fn all_traverse(&self, node: Node) -> impl Iterator<Item = NodeEdge> + '_ {
         AllEdges {
-            edges: self.arena.traverse_data(node.get()),
+            edges: self.arena.traverse_data::<false>(node.get()),
         }
     }
 
@@ -866,8 +896,8 @@ impl Xot {
     #[inline]
     pub fn reverse_traverse(&self, node: Node) -> impl Iterator<Item = NodeEdge> + '_ {
         self.arena
-            .reverse_traverse_data(node.get())
-            .filter(|(_, value)| arena::live(*value).is_normal())
+            .reverse_traverse_data::<true>(node.get())
+            .filter(|&(edge, value)| arena::keeps(edge.node_id(), value, Value::is_normal))
             .map(|(edge, _)| node_edge(edge))
     }
 
@@ -1015,7 +1045,7 @@ impl Iterator for NormalEdges<'_> {
     fn next(&mut self) -> Option<NodeEdge> {
         loop {
             let (edge, value) = self.edges.next()?;
-            if arena::live(value).is_normal() {
+            if arena::keeps(edge.node_id(), value, Value::is_normal) {
                 return Some(node_edge(edge));
             }
         }
@@ -1027,7 +1057,7 @@ impl Iterator for NormalEdges<'_> {
         F: FnMut(B, NodeEdge) -> B,
     {
         self.edges.fold(seed, move |acc, (edge, value)| {
-            if arena::live(value).is_normal() {
+            if arena::keeps(edge.node_id(), value, Value::is_normal) {
                 f(acc, node_edge(edge))
             } else {
                 acc
@@ -1100,7 +1130,7 @@ impl Iterator for NormalDescendants<'_> {
     fn next(&mut self) -> Option<Node> {
         loop {
             let (node_id, value) = self.nodes.next()?;
-            if arena::live(value).is_normal() {
+            if arena::keeps(node_id, value, Value::is_normal) {
                 return Some(Node::new(node_id));
             }
         }

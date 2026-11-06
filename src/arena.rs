@@ -45,6 +45,11 @@
 //! [`crate::compact`]), which have no slot, and [`is_compact_index1`] tells
 //! them apart.
 //!
+//! A read of a slot looks up its chunk in the chunk table, and that check
+//! fails exactly for a node of a compact tree. So each read has one compact
+//! branch where it used to panic, which calls an arm in [`crate::compact`];
+//! nothing else tells the two kinds of node apart on the way to a slot.
+//!
 //! A removed node leaves its slot on a free list, which a later
 //! [`Arena::new_node`] takes from, the slot freed first before the others.
 //! The generation of a slot goes up by one each time a node takes it again; a
@@ -147,7 +152,10 @@
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use crate::compact::Registry;
+use crate::compact::{
+    self, is_normal_arm, link_arm, no_value_arm, node_or_none, DescendantWalk, Registry,
+    TraverseWalk,
+};
 use crate::parsedtree::ParsedTree;
 
 /// The number of slots in a chunk is 2^`CHUNK_BITS`.
@@ -159,7 +167,6 @@ const CHUNK_MASK: u32 = (1 << CHUNK_BITS) - 1;
 /// The most chunks of an arena: the slots are at the positions below 2^31.
 const MAX_CHUNKS: usize = 1 << (31 - CHUNK_BITS);
 /// The first position of a node of a compact tree.
-#[cfg_attr(not(test), allow(dead_code))]
 const COMPACT_POSITION: u32 = 1 << 31;
 
 /// Whether a handle with the position plus one `index1`, which is not 0,
@@ -167,7 +174,6 @@ const COMPACT_POSITION: u32 = 1 << 31;
 /// chunk of such a position is at least [`MAX_CHUNKS`], beyond every chunk,
 /// so this holds exactly when the read of a slot finds no chunk.
 #[inline(always)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const fn is_compact_index1(index1: u32) -> bool {
     index1.wrapping_sub(1) >= COMPACT_POSITION
 }
@@ -182,11 +188,11 @@ fn place(index1: u32) -> (u32, usize) {
 
 // The fields of a slot that refer to other nodes, as indices into
 // `Slot::link` and `FreeSlot::link_generations`.
-const PARENT: usize = 0;
-const PREVIOUS: usize = 1;
-const NEXT: usize = 2;
-const FIRST: usize = 3;
-const LAST: usize = 4;
+pub(crate) const PARENT: usize = 0;
+pub(crate) const PREVIOUS: usize = 1;
+pub(crate) const NEXT: usize = 2;
+pub(crate) const FIRST: usize = 3;
+pub(crate) const LAST: usize = 4;
 
 /// The handle of a node in an [`Arena`]: the position of its slot plus one,
 /// and the generation of the node it was made for.
@@ -218,13 +224,29 @@ impl NodeId {
 
     /// Whether this is the handle of a node of a compact tree.
     #[inline(always)]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_compact(self) -> bool {
         is_compact_index1(self.index1.get())
     }
 
-    /// The handle of the first node in the slot at `index1`.
+    /// The handle of the node at the position plus one `index1`, which is
+    /// not 0, of the compact tree with `key`.
     #[inline(always)]
+    pub(crate) fn compact(index1: u32, key: u32) -> Self {
+        NodeId {
+            index1: NonZeroU32::new(index1).expect("a compact node has a position"),
+            generation: key,
+        }
+    }
+
+    /// The handle of a node of a tree: the generation is the key of the tree
+    /// for a compact tree, and 0 for a kept tree.
+    #[inline(always)]
+    pub(crate) fn of_tree(index1: NonZeroU32, generation: u32) -> Self {
+        NodeId { index1, generation }
+    }
+
+    /// The handle of the first node in the slot at `index1`.
+    #[cfg(test)]
     pub(crate) fn first_in(index1: NonZeroU32) -> Self {
         NodeId {
             index1,
@@ -257,6 +279,16 @@ pub(crate) enum NodeEdge {
     End(NodeId),
 }
 
+impl NodeEdge {
+    /// The node of the edge.
+    #[inline(always)]
+    pub(crate) fn node_id(self) -> NodeId {
+        match self {
+            NodeEdge::Start(node_id) | NodeEdge::End(node_id) => node_id,
+        }
+    }
+}
+
 /// The data that [`Arena::children_data`] gives for a child, as
 /// [`Arena::get`] gives it: it panics for a removed child.
 #[inline(always)]
@@ -265,6 +297,38 @@ pub(crate) fn live<T>(data: Option<&T>) -> &T {
         Some(data) => data,
         None => unreachable!("Try to access a freed node"),
     }
+}
+
+/// Whether an item of a walk that reads the data of a node is kept: `keep` of
+/// its data, as [`live`] gives it. An item without data is a node of a compact
+/// tree, which the walk gave because it belongs in it, or a removed node,
+/// which panics as [`live`] does.
+#[inline(always)]
+pub(crate) fn keeps<T>(node_id: NodeId, data: Option<&T>, keep: impl FnOnce(&T) -> bool) -> bool {
+    match data {
+        Some(data) => keep(data),
+        None => {
+            if !node_id.is_compact() {
+                freed_item();
+            }
+            true
+        }
+    }
+}
+
+/// The panic of [`live`], for an item of a walk.
+#[cold]
+#[inline(never)]
+fn freed_item() {
+    unreachable!("Try to access a freed node")
+}
+
+/// The chunk table holds this for each chunk: 32 bytes, so that indexing the
+/// table is one shift, for the slots of the chunk.
+#[derive(Debug)]
+#[repr(align(32))]
+struct Chunk<T> {
+    slots: Vec<Slot<T>>,
 }
 
 /// A slot: a node, or a free slot that a later node can take.
@@ -398,6 +462,22 @@ impl Link {
         }
     }
 
+    /// A reference to the node at the position plus one `index1` (0 for none)
+    /// of the compact tree with `key`.
+    #[inline(always)]
+    fn compact(index1: u32, key: u32) -> Link {
+        Link {
+            index1,
+            generation: Some(key),
+        }
+    }
+
+    /// The key of the tree of a reference to a node of a compact tree.
+    #[inline(always)]
+    fn key(self) -> u32 {
+        self.generation.unwrap_or(0)
+    }
+
     #[inline(always)]
     fn is_some(self) -> bool {
         self.index1 != 0
@@ -424,8 +504,8 @@ enum ConsistencyError {
 #[repr(C)]
 pub(crate) struct Arena<T> {
     /// The slots: the one at position `p` is
-    /// `chunks[p >> CHUNK_BITS][p & CHUNK_MASK]`.
-    chunks: Vec<Vec<Slot<T>>>,
+    /// `chunks[p >> CHUNK_BITS].slots[p & CHUNK_MASK]`.
+    chunks: Vec<Chunk<T>>,
     /// The number of slots.
     len: u32,
     /// The position plus one of the first slot of the free list, 0 when it
@@ -468,9 +548,9 @@ impl<T: Clone> Clone for Arena<T> {
             .chunks
             .iter()
             .map(|chunk| {
-                let mut copy = Vec::with_capacity(chunk.capacity());
-                copy.extend_from_slice(chunk);
-                copy
+                let mut slots = Vec::with_capacity(chunk.slots.capacity());
+                slots.extend_from_slice(&chunk.slots);
+                Chunk { slots }
             })
             .collect();
         Arena {
@@ -505,14 +585,48 @@ impl<T> Arena<T> {
     #[inline(always)]
     fn slot(&self, index1: u32) -> &Slot<T> {
         let (chunk, place) = place(index1);
-        &self.chunks[chunk as usize][place]
+        &self.chunks[chunk as usize].slots[place]
+    }
+
+    /// [`Arena::slot`], `None` for a position without a chunk: that of a node
+    /// of a compact tree. It makes the comparison that [`Arena::slot`] makes
+    /// before its panic, and no other.
+    #[inline(always)]
+    fn try_slot(&self, index1: u32) -> Option<&Slot<T>> {
+        let (chunk, place) = place(index1);
+        match self.chunks.get(chunk as usize) {
+            Some(chunk) => Some(&chunk.slots[place]),
+            None => None,
+        }
+    }
+
+    /// The compact trees.
+    #[cfg(any(test, feature = "compact-copy"))]
+    #[inline(always)]
+    pub(crate) fn compact(&self) -> &Registry {
+        &self.compact
+    }
+
+    /// Remove the compact tree with `key`; `false` if there is none.
+    #[cfg(test)]
+    pub(crate) fn remove_compact(&mut self, key: u32) -> bool {
+        self.compact.remove(key)
+    }
+
+    /// Add a compact tree, and return the handle of its root.
+    ///
+    /// Panics if the registry has no room.
+    #[cfg(any(test, feature = "compact-copy"))]
+    pub(crate) fn add_compact(&mut self, tree: compact::CompactTree) -> NodeId {
+        let key = self.compact.add(tree).expect("the registry has room");
+        NodeId::compact(compact::FIRST_INDEX1, key)
     }
 
     /// The slot at the position `index1 - 1`, to change; `index1` is not 0.
     #[inline(always)]
     fn slot_mut(&mut self, index1: u32) -> &mut Slot<T> {
         let (chunk, place) = place(index1);
-        &mut self.chunks[chunk as usize][place]
+        &mut self.chunks[chunk as usize].slots[place]
     }
 
     // Kept trees (see the module documentation).
@@ -616,6 +730,9 @@ impl<T> Arena<T> {
     pub(crate) fn parsed_tree(&self, node_id: NodeId) -> Option<ParsedTree> {
         let index1 = node_id.index1.get();
         if node_id.generation != 0 || !self.touches(index1) {
+            if is_compact_index1(index1) {
+                return Some(compact::parsed_tree_arm(&self.compact, node_id.generation));
+            }
             return None;
         }
         self.find_kept(index1).map(|k| self.kept.trees[k])
@@ -788,13 +905,15 @@ impl<T> Arena<T> {
                 assert!(chunk < MAX_CHUNKS, "Too many nodes in the arena");
                 // the first chunk grows like a Vec; every later one is made
                 // with room for all its slots, so that it never moves
-                self.chunks.push(if chunk == 0 {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(CHUNK_LEN)
+                self.chunks.push(Chunk {
+                    slots: if chunk == 0 {
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity(CHUNK_LEN)
+                    },
                 });
             }
-            self.chunks[chunk].push(Slot {
+            self.chunks[chunk].slots.push(Slot {
                 data: SlotData::Live(data),
                 link: [0; 5],
                 generation: 0,
@@ -934,10 +1053,29 @@ impl<T> Arena<T> {
     /// Panics if that node is removed.
     #[inline]
     pub(crate) fn get(&self, node_id: NodeId) -> &T {
-        match &self.slot(node_id.index1.get()).data {
+        let Some(slot) = self.try_slot(node_id.index1.get()) else {
+            no_value_arm(&self.compact, node_id.generation)
+        };
+        match &slot.data {
             SlotData::Live(data) => data,
             SlotData::Free(_) => unreachable!("Try to access a freed node"),
         }
+    }
+
+    /// [`Arena::get`], `None` for a node of a compact tree.
+    #[inline(always)]
+    pub(crate) fn try_get(&self, node_id: NodeId) -> Option<&T> {
+        match &self.try_slot(node_id.index1.get())?.data {
+            SlotData::Live(data) => Some(data),
+            SlotData::Free(_) => unreachable!("Try to access a freed node"),
+        }
+    }
+
+    /// Whether a node of a compact tree is neither a namespace nor an
+    /// attribute node.
+    #[inline(always)]
+    pub(crate) fn compact_is_normal(&self, node_id: NodeId) -> bool {
+        is_normal_arm(&self.compact, node_id.generation, node_id.index1.get())
     }
 
     /// The data of the node in the slot of `node_id`, to change.
@@ -965,7 +1103,7 @@ impl<T> Arena<T> {
         let (chunk_a, chunk_b) = (chunk_a as usize, chunk_b as usize);
         // split the slots, or the chunks, between the two
         let (slot_a, slot_b) = if chunk_a == chunk_b {
-            let chunk = &mut self.chunks[chunk_a];
+            let chunk = &mut self.chunks[chunk_a].slots;
             if in_a < in_b {
                 let (low, high) = chunk.split_at_mut(in_b);
                 (&mut low[in_a], &mut high[0])
@@ -975,10 +1113,10 @@ impl<T> Arena<T> {
             }
         } else if chunk_a < chunk_b {
             let (low, high) = self.chunks.split_at_mut(chunk_b);
-            (&mut low[chunk_a][in_a], &mut high[0][in_b])
+            (&mut low[chunk_a].slots[in_a], &mut high[0].slots[in_b])
         } else {
             let (low, high) = self.chunks.split_at_mut(chunk_a);
-            (&mut high[0][in_a], &mut low[chunk_b][in_b])
+            (&mut high[0].slots[in_a], &mut low[chunk_b].slots[in_b])
         };
         match (&mut slot_a.data, &mut slot_b.data) {
             (SlotData::Live(data_a), SlotData::Live(data_b)) => Some((data_a, data_b)),
@@ -992,29 +1130,39 @@ impl<T> Arena<T> {
     /// removed node, this is false for the handle of the removed node too.
     #[inline]
     pub(crate) fn is_removed(&self, node_id: NodeId) -> bool {
-        self.slot(node_id.index1.get()).is_free()
+        match self.try_slot(node_id.index1.get()) {
+            Some(slot) => slot.is_free(),
+            None => compact::is_removed_arm(&self.compact, node_id.generation),
+        }
     }
 
     /// Whether `node_id` is the handle of the node in its slot, which is not
     /// removed: then neither are the nodes of its tree, as a node that is
     /// not removed refers only to such nodes, so that the handle read from
     /// any of them has the generation of its slot. The traversals take the
-    /// short way through such a tree.
+    /// short way through such a tree. A node of a compact tree has no slot,
+    /// and the traversals take it through the box they keep for a root that
+    /// is not current.
     #[inline(always)]
     fn is_current(&self, node_id: NodeId) -> bool {
-        let slot = self.slot(node_id.index1.get());
-        !slot.is_free() && slot.generation == node_id.generation
+        match self.try_slot(node_id.index1.get()) {
+            Some(slot) => !slot.is_free() && slot.generation == node_id.generation,
+            None => false,
+        }
     }
 
-    /// The node that entry `k` of the fields of the slot of `node_id` refers
+    /// The node that entry `K` of the fields of the slot of `node_id` refers
     /// to. The generation comes from the slot of that node, read as
     /// [`Arena::get`] reads it, so that the compiler can share the two reads,
     /// unless the slot of `node_id` is free and kept it.
     #[inline(always)]
-    fn read_link(&self, node_id: NodeId, k: usize) -> Option<NodeId> {
-        let slot = self.slot(node_id.index1.get());
-        let index1 = NonZeroU32::new(slot.link[k])?;
-        let generation = match slot.kept_generation(k) {
+    fn read_link<const K: usize>(&self, node_id: NodeId) -> Option<NodeId> {
+        let Some(slot) = self.try_slot(node_id.index1.get()) else {
+            let key = node_id.generation;
+            return node_or_none(link_arm::<K>(&self.compact, key, node_id.index1.get()), key);
+        };
+        let index1 = NonZeroU32::new(slot.link[K])?;
+        let generation = match slot.kept_generation(K) {
             Some(generation) => generation,
             None => self.slot(index1.get()).generation,
         };
@@ -1022,49 +1170,114 @@ impl<T> Arena<T> {
     }
 
     /// The data of the node in the slot of `node_id`, and the node that entry
-    /// `k` of its fields refers to, with its data: [`Arena::get`] of the
+    /// `K` of its fields refers to, with its data: [`Arena::get`] of the
     /// node and of [`Arena::read_link`] in one go, which panics as that does
-    /// if either is removed.
+    /// if either is removed. For a node of a compact tree, which has no data,
+    /// `Err` with that node if it is of the same category as the node.
     #[inline(always)]
-    fn get_with_link(&self, node_id: NodeId, k: usize) -> (&T, Option<(NodeId, &T)>) {
+    fn get_with_link<const K: usize>(&self, node_id: NodeId) -> LinkWithData<'_, T> {
         let source = node_id.index1.get();
         let (chunk, place) = place(source);
-        let chunk = &self.chunks[chunk as usize];
-        let slot = &chunk[place];
+        let Some(chunk) = self.chunks.get(chunk as usize) else {
+            let key = node_id.generation;
+            return Err(node_or_none(
+                compact::same_category_arm::<K>(&self.compact, key, source),
+                key,
+            ));
+        };
+        let slot = &chunk.slots[place];
         let data = live(slot.data());
-        let Some(index1) = NonZeroU32::new(slot.link[k]) else {
-            return (data, None);
+        let Some(index1) = NonZeroU32::new(slot.link[K]) else {
+            return Ok((data, None));
         };
         // a slot that is not free keeps no generations
-        let target = target_slot(self, chunk, source, index1.get());
+        let target = target_slot(self, &chunk.slots, source, index1.get());
         let node_id = NodeId {
             index1,
             generation: target.generation,
         };
-        (data, Some((node_id, live(target.data()))))
+        Ok((data, Some((node_id, live(target.data())))))
     }
 
     /// The data of the node in the slot of `node_id`, and its next sibling
     /// with its data, as [`Arena::get`] and [`Arena::next_sibling`] give
-    /// them, which panics if either is removed.
+    /// them, which panics if either is removed. For a node of a compact tree,
+    /// `Err` with its next sibling of the same category.
     #[inline]
-    pub(crate) fn get_with_next_sibling(&self, node_id: NodeId) -> (&T, Option<(NodeId, &T)>) {
-        self.get_with_link(node_id, NEXT)
+    pub(crate) fn get_with_next_sibling(&self, node_id: NodeId) -> LinkWithData<'_, T> {
+        self.get_with_link::<NEXT>(node_id)
     }
 
     /// The data of the node in the slot of `node_id`, and its previous
     /// sibling with its data, as [`Arena::get`] and
     /// [`Arena::previous_sibling`] give them, which panics if either is
-    /// removed.
+    /// removed. For a node of a compact tree, `Err` with its previous sibling
+    /// of the same category.
     #[inline]
-    pub(crate) fn get_with_previous_sibling(&self, node_id: NodeId) -> (&T, Option<(NodeId, &T)>) {
-        self.get_with_link(node_id, PREVIOUS)
+    pub(crate) fn get_with_previous_sibling(&self, node_id: NodeId) -> LinkWithData<'_, T> {
+        self.get_with_link::<PREVIOUS>(node_id)
+    }
+
+    /// The first child of `node_id` whose data `keep` holds for: for a node of
+    /// a compact tree, the first child that is not a namespace or an attribute
+    /// node, which is what the crate gives as `keep`.
+    #[inline(always)]
+    pub(crate) fn first_child_where(
+        &self,
+        node_id: NodeId,
+        mut keep: impl FnMut(&T) -> bool,
+    ) -> Option<NodeId> {
+        let Some(slot) = self.try_slot(node_id.index1.get()) else {
+            let key = node_id.generation;
+            return node_or_none(
+                compact::first_normal_child_arm(&self.compact, key, node_id.index1.get()),
+                key,
+            );
+        };
+        let mut children = ChildrenData {
+            siblings: Siblings::<'_, T, NEXT>::new(
+                &self.chunks,
+                &self.compact,
+                slot.link_to(FIRST),
+                slot.link_to(LAST),
+            ),
+        };
+        loop {
+            let (node_id, data) = children.next()?;
+            if keep(live(data)) {
+                return Some(node_id);
+            }
+        }
+    }
+
+    /// The last child of `node_id` if `keep` holds for its data: for a node of
+    /// a compact tree, the last child if it is not a namespace or an attribute
+    /// node, which is what the crate gives as `keep`.
+    #[inline(always)]
+    pub(crate) fn last_child_where(
+        &self,
+        node_id: NodeId,
+        keep: impl FnOnce(&T) -> bool,
+    ) -> Option<NodeId> {
+        let Some(slot) = self.try_slot(node_id.index1.get()) else {
+            let key = node_id.generation;
+            return node_or_none(
+                compact::last_normal_child_arm(&self.compact, key, node_id.index1.get()),
+                key,
+            );
+        };
+        let index1 = NonZeroU32::new(slot.link[LAST])?;
+        let generation = match slot.kept_generation(LAST) {
+            Some(generation) => generation,
+            None => self.slot(index1.get()).generation,
+        };
+        keep(live(self.slot(index1.get()).data())).then_some(NodeId { index1, generation })
     }
 
     /// The parent of the node in the slot of `node_id`.
     #[inline]
     pub(crate) fn parent(&self, node_id: NodeId) -> Option<NodeId> {
-        self.read_link(node_id, PARENT)
+        self.read_link::<PARENT>(node_id)
     }
 
     /// The first child of the node in the slot of `node_id`. The crate reads
@@ -1072,25 +1285,25 @@ impl<T> Arena<T> {
     /// the tests read them here.
     #[cfg(test)]
     pub(crate) fn first_child(&self, node_id: NodeId) -> Option<NodeId> {
-        self.read_link(node_id, FIRST)
+        self.read_link::<FIRST>(node_id)
     }
 
     /// The last child of the node in the slot of `node_id`.
     #[inline]
     pub(crate) fn last_child(&self, node_id: NodeId) -> Option<NodeId> {
-        self.read_link(node_id, LAST)
+        self.read_link::<LAST>(node_id)
     }
 
     /// The next sibling of the node in the slot of `node_id`.
     #[inline]
     pub(crate) fn next_sibling(&self, node_id: NodeId) -> Option<NodeId> {
-        self.read_link(node_id, NEXT)
+        self.read_link::<NEXT>(node_id)
     }
 
     /// The previous sibling of the node in the slot of `node_id`.
     #[inline]
     pub(crate) fn previous_sibling(&self, node_id: NodeId) -> Option<NodeId> {
-        self.read_link(node_id, PREVIOUS)
+        self.read_link::<PREVIOUS>(node_id)
     }
 
     // The relations of indextree 4.7.2 (relations.rs and siblings_range.rs),
@@ -1850,26 +2063,45 @@ impl<T> Arena<T> {
         }
     }
 
+    /// The first and the last child of a node to walk through: for a node of
+    /// a compact tree, the children in `SUBSET` and no others.
+    #[inline(always)]
+    fn children_ends<const SUBSET: u8>(&self, node_id: NodeId) -> (Link, Link) {
+        match self.try_slot(node_id.index1.get()) {
+            Some(slot) => (slot.link_to(FIRST), slot.link_to(LAST)),
+            None => {
+                let key = node_id.generation;
+                let bounds = compact::children_bounds_arm::<SUBSET>(
+                    &self.compact,
+                    key,
+                    node_id.index1.get(),
+                );
+                (
+                    Link::compact(bounds as u32, key),
+                    Link::compact((bounds >> 32) as u32, key),
+                )
+            }
+        }
+    }
+
     /// The children of a node, first to last.
     pub(crate) fn children(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let slot = self.slot(node_id.index1.get());
-        Siblings::<'_, T, NEXT>::new(&self.chunks, slot.link_to(FIRST), slot.link_to(LAST))
+        let (head, tail) = self.children_ends::<{ compact::SUBSET_ALL }>(node_id);
+        Siblings::<'_, T, NEXT>::new(&self.chunks, &self.compact, head, tail)
     }
 
     /// The children of a node with their data, first to last, `None` for a
     /// removed child; [`live`] gives the data as [`Arena::get`] does. Each
-    /// step reads one slot.
-    pub(crate) fn children_data(
+    /// step reads one slot. A walk through the children of a node of a compact
+    /// tree gives the children in `SUBSET` and no others, without data; for a
+    /// node with a slot the caller filters them, with [`keeps`].
+    pub(crate) fn children_data<const SUBSET: u8>(
         &self,
         node_id: NodeId,
     ) -> impl Iterator<Item = (NodeId, Option<&T>)> + '_ {
-        let slot = self.slot(node_id.index1.get());
+        let (head, tail) = self.children_ends::<SUBSET>(node_id);
         ChildrenData {
-            siblings: Siblings::<'_, T, NEXT>::new(
-                &self.chunks,
-                slot.link_to(FIRST),
-                slot.link_to(LAST),
-            ),
+            siblings: Siblings::<'_, T, NEXT>::new(&self.chunks, &self.compact, head, tail),
         }
     }
 
@@ -1896,8 +2128,10 @@ impl<T> Arena<T> {
         mut visit: impl FnMut(NodeId, &T) -> Option<R>,
     ) -> Option<R> {
         // the children are mostly in the chunk of the parent
-        let mut cursor = Cursor::new(&self.chunks);
-        let parent = cursor.slot(node_id.index1.get());
+        let mut cursor = Cursor::new(&self.chunks, &self.compact);
+        let Some(parent) = cursor.try_slot(node_id.index1.get()) else {
+            no_value_arm(&self.compact, node_id.generation)
+        };
         debug_assert!(!parent.is_free(), "the parent is removed");
         let (mut next, last) = (parent.link[FIRST], parent.link[LAST]);
         while let Some(mut index1) = NonZeroU32::new(next) {
@@ -1938,20 +2172,22 @@ impl<T> Arena<T> {
     /// through them with [`Arena::descendants_data`]; the tests use this.
     #[cfg(test)]
     pub(crate) fn descendants(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        self.descendants_data(node_id).map(|(node_id, _)| node_id)
+        self.descendants_data::<false>(node_id)
+            .map(|(node_id, _)| node_id)
     }
 
     /// The node and its descendants, in document order, each with its data,
     /// `None` for a removed node; [`live`] gives the data as [`Arena::get`]
-    /// does. The data comes from the slot that the step reads anyway.
+    /// does. The data comes from the slot that the step reads anyway. From a
+    /// node of a compact tree the walk gives no data, and leaves out namespace
+    /// and attribute nodes if `NORMAL`.
     #[inline]
-    pub(crate) fn descendants_data(&self, node_id: NodeId) -> Descendants<'_, T> {
-        let general = (!self.is_current(node_id)).then(|| {
-            Box::new(GeneralDescendants {
-                root: node_id,
-                next: Link::known(node_id),
-            })
-        });
+    pub(crate) fn descendants_data<const NORMAL: bool>(
+        &self,
+        node_id: NodeId,
+    ) -> Descendants<'_, T> {
+        let general =
+            (!self.is_current(node_id)).then(|| self.general_descendants(node_id, NORMAL));
         Descendants {
             chunks: &self.chunks,
             // the steps from a root that is not current go through `general`
@@ -1965,20 +2201,57 @@ impl<T> Arena<T> {
         }
     }
 
+    /// The state of a walk of [`Arena::descendants_data`] from a root that is
+    /// not current.
+    #[cold]
+    #[inline(never)]
+    fn general_descendants(&self, node_id: NodeId, normal: bool) -> Box<GeneralDescendants<'_>> {
+        Box::new(if node_id.is_compact() {
+            GeneralDescendants::Compact(DescendantWalk::new(
+                &self.compact,
+                node_id.generation,
+                node_id.index1.get(),
+                normal,
+            ))
+        } else {
+            GeneralDescendants::Removed {
+                root: node_id,
+                next: Link::known(node_id),
+            }
+        })
+    }
+
     /// The edges of the node and its descendants, in document order: the
     /// start and the end of each node, with those of its descendants between
     /// them. The crate goes through them with [`Arena::traverse_data`]; the
     /// tests use this.
     #[cfg(test)]
     pub(crate) fn traverse(&self, node_id: NodeId) -> impl Iterator<Item = NodeEdge> + '_ {
-        self.traverse_data(node_id).map(|(edge, _)| edge)
+        self.traverse_data::<false>(node_id).map(|(edge, _)| edge)
+    }
+
+    /// The state of a walk of [`Arena::traverse_data`] from a root that is not
+    /// current.
+    #[cold]
+    #[inline(never)]
+    fn general_traverse(&self, node_id: NodeId, normal: bool) -> Box<GeneralTraverse<'_>> {
+        Box::new(if node_id.is_compact() {
+            GeneralTraverse::Compact(TraverseWalk::new(
+                &self.compact,
+                node_id.generation,
+                node_id.index1.get(),
+                normal,
+            ))
+        } else {
+            GeneralTraverse::Removed(self.traverse_start(node_id), &self.compact)
+        })
     }
 
     /// The edges of [`Arena::traverse`], each with the data of its node, as
-    /// [`Arena::descendants_data`] gives it.
+    /// [`Arena::descendants_data`] gives it; `NORMAL` as there.
     #[inline]
-    pub(crate) fn traverse_data(&self, node_id: NodeId) -> Traverse<'_, T> {
-        let general = (!self.is_current(node_id)).then(|| Box::new(self.traverse_start(node_id)));
+    pub(crate) fn traverse_data<const NORMAL: bool>(&self, node_id: NodeId) -> Traverse<'_, T> {
+        let general = (!self.is_current(node_id)).then(|| self.general_traverse(node_id, NORMAL));
         Traverse {
             chunks: &self.chunks,
             // the steps from a root that is not current go through `general`
@@ -2014,27 +2287,34 @@ impl<T> Arena<T> {
         &self,
         state: &mut TraverseState,
     ) -> Option<(NodeEdge, Option<&T>)> {
-        let (edge, slot) = traverse_next(&self.chunks, state.root, &mut state.next)?;
-        Some((edge, slot.data()))
+        let (edge, slot) = traverse_next(&self.chunks, &self.compact, state.root, &mut state.next)?;
+        Some((edge, slot.and_then(|slot| slot.data())))
     }
 
     /// The edges of the node and its descendants, in reverse document order.
     #[inline]
     pub(crate) fn reverse_traverse(&self, node_id: NodeId) -> impl Iterator<Item = NodeEdge> + '_ {
-        self.reverse_traverse_data(node_id).map(|(edge, _)| edge)
+        self.reverse_traverse_data::<false>(node_id)
+            .map(|(edge, _)| edge)
     }
 
     /// The edges of [`Arena::reverse_traverse`], each with the data of its
-    /// node, as [`Arena::descendants_data`] gives it.
+    /// node, as [`Arena::descendants_data`] gives it; `NORMAL` as there.
     #[inline]
-    pub(crate) fn reverse_traverse_data(
+    pub(crate) fn reverse_traverse_data<const NORMAL: bool>(
         &self,
         node_id: NodeId,
     ) -> impl Iterator<Item = (NodeEdge, Option<&T>)> + '_ {
-        ReverseTraverse {
+        // from a namespace or an attribute node, which has no descendants, a
+        // walk of the others gives nothing
+        let skip = NORMAL
+            && node_id.is_compact()
+            && !is_normal_arm(&self.compact, node_id.generation, node_id.index1.get());
+        ReverseTraverse::<'_, T, NORMAL> {
             chunks: &self.chunks,
+            compact: &self.compact,
             root: node_id,
-            next: Some(Edge::End(Link::known(node_id))),
+            next: (!skip).then_some(Edge::End(Link::known(node_id))),
         }
     }
 
@@ -2043,16 +2323,31 @@ impl<T> Arena<T> {
     /// it: the next sibling of the node, or of its nearest ancestor that has
     /// one, then each node after it in document order, up to the end of the
     /// tree. Each step reads one slot, and the slots of the ancestors it
-    /// climbs to where a node has no first child and no next sibling.
+    /// climbs to where a node has no first child and no next sibling. `NORMAL`
+    /// as in [`Arena::descendants_data`].
     #[inline]
-    pub(crate) fn following(
+    pub(crate) fn following<const NORMAL: bool>(
         &self,
         node_id: NodeId,
     ) -> impl Iterator<Item = (NodeId, Option<&T>)> + '_ {
-        let slot = self.slot(node_id.index1.get());
-        Following {
+        let next = match self.try_slot(node_id.index1.get()) {
+            Some(slot) => following_link(&self.chunks, slot),
+            None => {
+                let key = node_id.generation;
+                Link::compact(
+                    compact::following_start_arm::<NORMAL>(
+                        &self.compact,
+                        key,
+                        node_id.index1.get(),
+                    ),
+                    key,
+                )
+            }
+        };
+        Following::<'_, T, NORMAL> {
             chunks: &self.chunks,
-            next: following_link(&self.chunks, slot),
+            compact: &self.compact,
+            next,
         }
     }
 
@@ -2061,46 +2356,77 @@ impl<T> Arena<T> {
     /// last descendant of the previous sibling of a node comes after it, or
     /// its parent where it has no previous sibling, up to the root of the
     /// tree. Each step reads one slot, and the slots that it goes down
-    /// through by the last child.
+    /// through by the last child. `NORMAL` as in
+    /// [`Arena::descendants_data`].
     #[inline]
-    pub(crate) fn reverse_preorder(
+    pub(crate) fn reverse_preorder<const NORMAL: bool>(
         &self,
         node_id: NodeId,
     ) -> impl Iterator<Item = (NodeId, Option<&T>)> + '_ {
-        ReversePreorder {
+        let next = if NORMAL && node_id.is_compact() {
+            let key = node_id.generation;
+            Link::compact(
+                compact::reverse_preorder_start_arm(&self.compact, key, node_id.index1.get()),
+                key,
+            )
+        } else {
+            Link::known(node_id)
+        };
+        ReversePreorder::<'_, T, NORMAL> {
             chunks: &self.chunks,
-            next: Link::known(node_id),
+            compact: &self.compact,
+            next,
         }
     }
 
     /// The node and its ancestors, from the node up.
     pub(crate) fn ancestors(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         Ancestors {
-            cursor: Cursor::new(&self.chunks),
+            cursor: Cursor::new(&self.chunks, &self.compact),
             next: Link::known(node_id),
         }
     }
 
     /// The node and the siblings that follow it.
     pub(crate) fn following_siblings(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let parent = self.slot(node_id.index1.get()).link[PARENT];
-        let tail = if parent != 0 {
-            self.slot(parent).link_to(LAST)
-        } else {
-            Link::NONE
+        let tail = match self.try_slot(node_id.index1.get()) {
+            Some(slot) => {
+                let parent = slot.link[PARENT];
+                if parent != 0 {
+                    self.slot(parent).link_to(LAST)
+                } else {
+                    Link::NONE
+                }
+            }
+            None => self.compact_sibling_tail::<NEXT>(node_id),
         };
-        Siblings::<'_, T, NEXT>::new(&self.chunks, Link::known(node_id), tail)
+        Siblings::<'_, T, NEXT>::new(&self.chunks, &self.compact, Link::known(node_id), tail)
     }
 
     /// The node and the siblings that precede it, from the node back.
     pub(crate) fn preceding_siblings(&self, node_id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        let parent = self.slot(node_id.index1.get()).link[PARENT];
-        let tail = if parent != 0 {
-            self.slot(parent).link_to(FIRST)
-        } else {
-            Link::NONE
+        let tail = match self.try_slot(node_id.index1.get()) {
+            Some(slot) => {
+                let parent = slot.link[PARENT];
+                if parent != 0 {
+                    self.slot(parent).link_to(FIRST)
+                } else {
+                    Link::NONE
+                }
+            }
+            None => self.compact_sibling_tail::<PREVIOUS>(node_id),
         };
-        Siblings::<'_, T, PREVIOUS>::new(&self.chunks, Link::known(node_id), tail)
+        Siblings::<'_, T, PREVIOUS>::new(&self.chunks, &self.compact, Link::known(node_id), tail)
+    }
+
+    /// Where a walk along siblings from a node of a compact tree ends.
+    #[inline(always)]
+    fn compact_sibling_tail<const STEP: usize>(&self, node_id: NodeId) -> Link {
+        let key = node_id.generation;
+        Link::compact(
+            compact::sibling_tail_arm::<STEP>(&self.compact, key, node_id.index1.get()),
+            key,
+        )
     }
 }
 
@@ -2119,8 +2445,8 @@ impl<T: PartialEq + std::fmt::Debug> Arena<T> {
         }
         self.chunks
             .iter()
-            .flatten()
-            .zip(other.chunks.iter().flatten())
+            .flat_map(|chunk| chunk.slots.iter())
+            .zip(other.chunks.iter().flat_map(|chunk| chunk.slots.iter()))
             .enumerate()
             .find(|(_, (a, b))| a != b)
             .map(|(position, (a, b))| format!("slot {position}: {a:?} against {b:?}"))
@@ -2131,10 +2457,24 @@ impl<T: PartialEq + std::fmt::Debug> Arena<T> {
 /// [`Arena::get`] reads it, so that the compiler can share the two reads of
 /// a node by an iterator and by its caller; `index1` is not 0.
 #[inline(always)]
-fn slot_in<T>(chunks: &[Vec<Slot<T>>], index1: u32) -> &Slot<T> {
+fn slot_in<T>(chunks: &[Chunk<T>], index1: u32) -> &Slot<T> {
     let (chunk, place) = place(index1);
-    &chunks[chunk as usize][place]
+    &chunks[chunk as usize].slots[place]
 }
+
+/// [`slot_in`], `None` for a position without a chunk: that of a node of a
+/// compact tree. It makes the comparison of that read and no other.
+#[inline(always)]
+fn try_slot_in<T>(chunks: &[Chunk<T>], index1: u32) -> Option<&Slot<T>> {
+    let (chunk, place) = place(index1);
+    match chunks.get(chunk as usize) {
+        Some(chunk) => Some(&chunk.slots[place]),
+        None => None,
+    }
+}
+
+/// What [`Arena::get_with_next_sibling`] gives.
+pub(crate) type LinkWithData<'a, T> = Result<(&'a T, Option<(NodeId, &'a T)>), Option<NodeId>>;
 
 /// The slot with the position plus one `target`, which the slot with the
 /// position plus one `source`, in `chunk`, refers to: the nodes a node
@@ -2161,7 +2501,9 @@ fn target_slot<'a, T>(
 /// read without the chunk table.
 #[derive(Clone)]
 struct Cursor<'a, T> {
-    chunks: &'a [Vec<Slot<T>>],
+    chunks: &'a [Chunk<T>],
+    /// The compact trees, for an arm.
+    compact: &'a Registry,
     chunk: &'a [Slot<T>],
     /// The index of `chunk` in `chunks`, `u32::MAX` before the first read.
     chunk_index: u32,
@@ -2169,23 +2511,25 @@ struct Cursor<'a, T> {
 
 impl<'a, T> Cursor<'a, T> {
     #[inline(always)]
-    fn new(chunks: &'a [Vec<Slot<T>>]) -> Self {
+    fn new(chunks: &'a [Chunk<T>], compact: &'a Registry) -> Self {
         Cursor {
             chunks,
+            compact,
             chunk: &[],
             chunk_index: u32::MAX,
         }
     }
 
-    /// The slot at the position `index1 - 1`; `index1` is not 0.
+    /// The slot at the position `index1 - 1`, `None` for a position without a
+    /// chunk: that of a node of a compact tree; `index1` is not 0.
     #[inline(always)]
-    fn slot(&mut self, index1: u32) -> &'a Slot<T> {
+    fn try_slot(&mut self, index1: u32) -> Option<&'a Slot<T>> {
         let (chunk_index, place) = place(index1);
         if chunk_index != self.chunk_index {
-            self.chunk = &self.chunks[chunk_index as usize];
+            self.chunk = &self.chunks.get(chunk_index as usize)?.slots;
             self.chunk_index = chunk_index;
         }
-        &self.chunk[place]
+        Some(&self.chunk[place])
     }
 
     /// The chunk of the slot at the position `index1 - 1`, and the position
@@ -2194,7 +2538,7 @@ impl<'a, T> Cursor<'a, T> {
     fn chunk(&mut self, index1: u32) -> (&'a [Slot<T>], usize) {
         let (chunk_index, place) = place(index1);
         if chunk_index != self.chunk_index {
-            self.chunk = &self.chunks[chunk_index as usize];
+            self.chunk = &self.chunks[chunk_index as usize].slots;
             self.chunk_index = chunk_index;
         }
         (self.chunk, place)
@@ -2215,19 +2559,28 @@ struct Siblings<'a, T, const STEP: usize> {
 
 impl<'a, T, const STEP: usize> Siblings<'a, T, STEP> {
     #[inline(always)]
-    fn new(chunks: &'a [Vec<Slot<T>>], head: Link, tail: Link) -> Self {
+    fn new(chunks: &'a [Chunk<T>], compact: &'a Registry, head: Link, tail: Link) -> Self {
         Siblings {
-            cursor: Cursor::new(chunks),
+            cursor: Cursor::new(chunks, compact),
             head,
             tail,
         }
     }
 
-    /// The next node and its slot.
+    /// The next node and its slot, `None` for a node of a compact tree.
     #[inline(always)]
-    fn step(&mut self) -> Option<(NodeId, &'a Slot<T>)> {
+    fn step(&mut self) -> Option<(NodeId, Option<&'a Slot<T>>)> {
         let index1 = NonZeroU32::new(self.head.index1)?;
-        let slot = self.cursor.slot(index1.get());
+        let Some(slot) = self.cursor.try_slot(index1.get()) else {
+            let key = self.head.key();
+            self.head.index1 = compact::siblings_step_arm::<STEP>(
+                self.cursor.compact,
+                key,
+                index1.get(),
+                self.tail.index1,
+            );
+            return Some((NodeId::of_tree(index1, key), None));
+        };
         let head = NodeId {
             index1,
             generation: self.head.generation.unwrap_or(slot.generation),
@@ -2242,7 +2595,7 @@ impl<'a, T, const STEP: usize> Siblings<'a, T, STEP> {
         } else {
             self.head = slot.link_to(STEP);
         }
-        Some((head, slot))
+        Some((head, Some(slot)))
     }
 }
 
@@ -2272,9 +2625,12 @@ impl<'a, T> Iterator for ChildrenData<'a, T> {
         let (node_id, slot) = self.siblings.step()?;
         Some((
             node_id,
-            match &slot.data {
-                SlotData::Live(data) => Some(data),
-                SlotData::Free(_) => None,
+            match slot {
+                Some(Slot {
+                    data: SlotData::Live(data),
+                    ..
+                }) => Some(data),
+                _ => None,
             },
         ))
     }
@@ -2296,7 +2652,11 @@ impl<T> Iterator for Ancestors<'_, T> {
     #[inline(always)]
     fn next(&mut self) -> Option<NodeId> {
         let index1 = NonZeroU32::new(self.next.index1)?;
-        let slot = self.cursor.slot(index1.get());
+        let Some(slot) = self.cursor.try_slot(index1.get()) else {
+            let key = self.next.key();
+            self.next.index1 = link_arm::<PARENT>(self.cursor.compact, key, index1.get());
+            return Some(NodeId::of_tree(index1, key));
+        };
         let node_id = NodeId {
             index1,
             generation: self.next.generation.unwrap_or(slot.generation),
@@ -2317,10 +2677,11 @@ impl<T> std::iter::FusedIterator for Ancestors<'_, T> {}
 /// removed, and each step only reads positions, with the generation of each
 /// node from its slot. From another root, a removed one or one whose slot a
 /// later node took, the steps take the generations that free slots kept
-/// too, in [`descendants_general`].
+/// too, in [`descendants_general`]. From a root in a compact tree, which has
+/// no slot, so do the steps, which read the record of each node.
 #[derive(Clone)]
 pub(crate) struct Descendants<'a, T> {
-    chunks: &'a [Vec<Slot<T>>],
+    chunks: &'a [Chunk<T>],
     /// The position plus one of the slot of the next node, 0 at the end.
     next: u32,
     /// The position plus one of the slot of the root.
@@ -2328,14 +2689,16 @@ pub(crate) struct Descendants<'a, T> {
     /// The traversal from a root that is not current, `None` for a root that
     /// is; in a box, so that the steps of the other traversals keep their
     /// state in registers.
-    general: Option<Box<GeneralDescendants>>,
+    general: Option<Box<GeneralDescendants<'a>>>,
 }
 
 /// The state of [`Descendants`] from a root that is not current.
 #[derive(Clone, Copy)]
-struct GeneralDescendants {
-    root: NodeId,
-    next: Link,
+enum GeneralDescendants<'a> {
+    /// From a removed node, or one whose slot a later node took.
+    Removed { root: NodeId, next: Link },
+    /// From a node of a compact tree.
+    Compact(DescendantWalk<'a>),
 }
 
 impl<'a, T> Iterator for Descendants<'a, T> {
@@ -2387,10 +2750,13 @@ impl<'a, T> Iterator for Descendants<'a, T> {
 #[cold]
 #[inline(never)]
 fn descendants_general<'a, T>(
-    chunks: &'a [Vec<Slot<T>>],
-    general: &mut GeneralDescendants,
+    chunks: &'a [Chunk<T>],
+    general: &mut GeneralDescendants<'_>,
 ) -> Option<(NodeId, Option<&'a T>)> {
-    let GeneralDescendants { root, next } = general;
+    let (root, next) = match general {
+        GeneralDescendants::Compact(walk) => return walk.step().map(|node_id| (node_id, None)),
+        GeneralDescendants::Removed { root, next } => (root, next),
+    };
     let index1 = NonZeroU32::new(next.index1)?;
     let slot = slot_in(chunks, index1.get());
     let node_id = NodeId {
@@ -2442,10 +2808,12 @@ enum Edge {
 /// removed, and each step only reads positions, with the generation of each
 /// node from its slot. From another root, a removed one or one whose slot a
 /// later node took, the steps of [`traverse_next`] take the generations that
-/// free slots kept too, in [`traverse_general`].
+/// free slots kept too, in [`traverse_general`]. From a root in a compact
+/// tree, which has no slot, so do the steps, which read the record of each
+/// node.
 #[derive(Clone)]
 pub(crate) struct Traverse<'a, T> {
-    chunks: &'a [Vec<Slot<T>>],
+    chunks: &'a [Chunk<T>],
     /// The next edge, `None` at the end and for a root that is not current.
     next: Option<FastEdge>,
     /// The position plus one of the slot of the root.
@@ -2457,7 +2825,16 @@ pub(crate) struct Traverse<'a, T> {
     /// The traversal from a root that is not current, `None` for a root that
     /// is; in a box, so that the steps of the other traversals keep their
     /// state in registers.
-    general: Option<Box<TraverseState>>,
+    general: Option<Box<GeneralTraverse<'a>>>,
+}
+
+/// The state of [`Traverse`] from a root that is not current.
+#[derive(Clone, Copy)]
+enum GeneralTraverse<'a> {
+    /// From a removed node, or one whose slot a later node took.
+    Removed(TraverseState, &'a Registry),
+    /// From a node of a compact tree.
+    Compact(TraverseWalk<'a>),
 }
 
 /// The next edge of a traversal from a root that is current: the start or
@@ -2600,10 +2977,16 @@ impl<'a, T> Iterator for Traverse<'a, T> {
 #[cold]
 #[inline(never)]
 fn traverse_general<'a, T>(
-    chunks: &'a [Vec<Slot<T>>],
-    state: &mut TraverseState,
+    chunks: &'a [Chunk<T>],
+    general: &mut GeneralTraverse<'_>,
 ) -> Option<(NodeEdge, Option<&'a T>)> {
-    traverse_next(chunks, state.root, &mut state.next).map(|(edge, slot)| (edge, slot.data()))
+    match general {
+        GeneralTraverse::Compact(walk) => walk.step().map(|edge| (edge, None)),
+        GeneralTraverse::Removed(state, compact) => {
+            traverse_next(chunks, compact, state.root, &mut state.next)
+                .map(|(edge, slot)| (edge, slot.and_then(|slot| slot.data())))
+        }
+    }
 }
 
 /// A traversal that [`Arena::traverse_step`] takes one edge at a time: the
@@ -2615,18 +2998,31 @@ pub(crate) struct TraverseState {
 }
 
 /// The edge of a traversal of `root` that `next` stands for, and the slot of
-/// its node, which it reads; `next` becomes the edge after it, or `None` at
-/// the end: a step of [`Traverse`].
+/// its node, which it reads, `None` for a node of a compact tree; `next`
+/// becomes the edge after it, or `None` at the end: a step of [`Traverse`].
 #[inline(always)]
 fn traverse_next<'a, T>(
-    chunks: &'a [Vec<Slot<T>>],
+    chunks: &'a [Chunk<T>],
+    compact: &Registry,
     root: NodeId,
     next: &mut Option<Edge>,
-) -> Option<(NodeEdge, &'a Slot<T>)> {
+) -> Option<(NodeEdge, Option<&'a Slot<T>>)> {
     match next.take()? {
         Edge::Start(link) => {
             let index1 = NonZeroU32::new(link.index1)?;
-            let slot = slot_in(chunks, index1.get());
+            let Some(slot) = try_slot_in(chunks, index1.get()) else {
+                let key = link.key();
+                *next = compact_edge(
+                    compact::traverse_step_arm::<false>(
+                        compact,
+                        key,
+                        index1.get(),
+                        root.index1.get(),
+                    ),
+                    key,
+                );
+                return Some((NodeEdge::Start(NodeId::of_tree(index1, key)), None));
+            };
             let node_id = NodeId {
                 index1,
                 generation: link.generation.unwrap_or(slot.generation),
@@ -2636,18 +3032,44 @@ fn traverse_next<'a, T>(
             } else {
                 Edge::End(Link::known(node_id))
             });
-            Some((NodeEdge::Start(node_id), slot))
+            Some((NodeEdge::Start(node_id), Some(slot)))
         }
         Edge::End(link) => {
             let index1 = NonZeroU32::new(link.index1)?;
-            let slot = slot_in(chunks, index1.get());
+            let Some(slot) = try_slot_in(chunks, index1.get()) else {
+                let key = link.key();
+                *next = compact_edge(
+                    compact::traverse_step_arm::<true>(
+                        compact,
+                        key,
+                        index1.get(),
+                        root.index1.get(),
+                    ),
+                    key,
+                );
+                return Some((NodeEdge::End(NodeId::of_tree(index1, key)), None));
+            };
             let node_id = NodeId {
                 index1,
                 generation: link.generation.unwrap_or(slot.generation),
             };
             *next = after_end(slot, node_id, root);
-            Some((NodeEdge::End(node_id), slot))
+            Some((NodeEdge::End(node_id), Some(slot)))
         }
+    }
+}
+
+/// The edge that an arm gave: a position plus one, with bit 32 set for an
+/// end; none at 0.
+#[inline(always)]
+fn compact_edge(edge: u64, key: u32) -> Option<Edge> {
+    let link = Link::compact(edge as u32, key);
+    if link.index1 == 0 {
+        None
+    } else if edge >> 32 == 0 {
+        Some(Edge::Start(link))
+    } else {
+        Some(Edge::End(link))
     }
 }
 
@@ -2673,13 +3095,14 @@ impl<T> std::iter::FusedIterator for Traverse<'_, T> {}
 /// The edges of a node and its descendants in reverse document order
 /// (indextree's `ReverseTraverse`). Each step reads one slot.
 #[derive(Clone)]
-struct ReverseTraverse<'a, T> {
-    chunks: &'a [Vec<Slot<T>>],
+struct ReverseTraverse<'a, T, const NORMAL: bool> {
+    chunks: &'a [Chunk<T>],
+    compact: &'a Registry,
     root: NodeId,
     next: Option<Edge>,
 }
 
-impl<'a, T> Iterator for ReverseTraverse<'a, T> {
+impl<'a, T, const NORMAL: bool> Iterator for ReverseTraverse<'a, T, NORMAL> {
     type Item = (NodeEdge, Option<&'a T>);
 
     #[inline(always)]
@@ -2687,7 +3110,19 @@ impl<'a, T> Iterator for ReverseTraverse<'a, T> {
         match self.next.take()? {
             Edge::End(link) => {
                 let index1 = NonZeroU32::new(link.index1)?;
-                let slot = slot_in(self.chunks, index1.get());
+                let Some(slot) = try_slot_in(self.chunks, index1.get()) else {
+                    let key = link.key();
+                    self.next = compact_edge(
+                        compact::reverse_traverse_step_arm::<NORMAL, true>(
+                            self.compact,
+                            key,
+                            index1.get(),
+                            self.root.index1.get(),
+                        ),
+                        key,
+                    );
+                    return Some((NodeEdge::End(NodeId::of_tree(index1, key)), None));
+                };
                 let node_id = NodeId {
                     index1,
                     generation: link.generation.unwrap_or(slot.generation),
@@ -2701,7 +3136,19 @@ impl<'a, T> Iterator for ReverseTraverse<'a, T> {
             }
             Edge::Start(link) => {
                 let index1 = NonZeroU32::new(link.index1)?;
-                let slot = slot_in(self.chunks, index1.get());
+                let Some(slot) = try_slot_in(self.chunks, index1.get()) else {
+                    let key = link.key();
+                    self.next = compact_edge(
+                        compact::reverse_traverse_step_arm::<NORMAL, false>(
+                            self.compact,
+                            key,
+                            index1.get(),
+                            self.root.index1.get(),
+                        ),
+                        key,
+                    );
+                    return Some((NodeEdge::Start(NodeId::of_tree(index1, key)), None));
+                };
                 let node_id = NodeId {
                     index1,
                     generation: link.generation.unwrap_or(slot.generation),
@@ -2721,13 +3168,13 @@ impl<'a, T> Iterator for ReverseTraverse<'a, T> {
     }
 }
 
-impl<T> std::iter::FusedIterator for ReverseTraverse<'_, T> {}
+impl<T, const NORMAL: bool> std::iter::FusedIterator for ReverseTraverse<'_, T, NORMAL> {}
 
 /// The node after the node in `slot` in document order that is not one of
 /// its descendants: its next sibling, or that of its nearest ancestor that
 /// has one, or none.
 #[inline(always)]
-fn following_link<T>(chunks: &[Vec<Slot<T>>], slot: &Slot<T>) -> Link {
+fn following_link<T>(chunks: &[Chunk<T>], slot: &Slot<T>) -> Link {
     if slot.link[NEXT] != 0 {
         return slot.link_to(NEXT);
     }
@@ -2744,18 +3191,24 @@ fn following_link<T>(chunks: &[Vec<Slot<T>>], slot: &Slot<T>) -> Link {
 
 /// The nodes that [`Arena::following`] gives.
 #[derive(Clone)]
-struct Following<'a, T> {
-    chunks: &'a [Vec<Slot<T>>],
+struct Following<'a, T, const NORMAL: bool> {
+    chunks: &'a [Chunk<T>],
+    compact: &'a Registry,
     next: Link,
 }
 
-impl<'a, T> Iterator for Following<'a, T> {
+impl<'a, T, const NORMAL: bool> Iterator for Following<'a, T, NORMAL> {
     type Item = (NodeId, Option<&'a T>);
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         let index1 = NonZeroU32::new(self.next.index1)?;
-        let slot = slot_in(self.chunks, index1.get());
+        let Some(slot) = try_slot_in(self.chunks, index1.get()) else {
+            let key = self.next.key();
+            self.next.index1 =
+                compact::following_step_arm::<NORMAL>(self.compact, key, index1.get());
+            return Some((NodeId::of_tree(index1, key), None));
+        };
         let node_id = NodeId {
             index1,
             generation: self.next.generation.unwrap_or(slot.generation),
@@ -2769,22 +3222,28 @@ impl<'a, T> Iterator for Following<'a, T> {
     }
 }
 
-impl<T> std::iter::FusedIterator for Following<'_, T> {}
+impl<T, const NORMAL: bool> std::iter::FusedIterator for Following<'_, T, NORMAL> {}
 
 /// The nodes that [`Arena::reverse_preorder`] gives.
 #[derive(Clone)]
-struct ReversePreorder<'a, T> {
-    chunks: &'a [Vec<Slot<T>>],
+struct ReversePreorder<'a, T, const NORMAL: bool> {
+    chunks: &'a [Chunk<T>],
+    compact: &'a Registry,
     next: Link,
 }
 
-impl<'a, T> Iterator for ReversePreorder<'a, T> {
+impl<'a, T, const NORMAL: bool> Iterator for ReversePreorder<'a, T, NORMAL> {
     type Item = (NodeId, Option<&'a T>);
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         let index1 = NonZeroU32::new(self.next.index1)?;
-        let slot = slot_in(self.chunks, index1.get());
+        let Some(slot) = try_slot_in(self.chunks, index1.get()) else {
+            let key = self.next.key();
+            self.next.index1 =
+                compact::reverse_preorder_step_arm::<NORMAL>(self.compact, key, index1.get());
+            return Some((NodeId::of_tree(index1, key), None));
+        };
         let node_id = NodeId {
             index1,
             generation: self.next.generation.unwrap_or(slot.generation),
@@ -2808,7 +3267,7 @@ impl<'a, T> Iterator for ReversePreorder<'a, T> {
     }
 }
 
-impl<T> std::iter::FusedIterator for ReversePreorder<'_, T> {}
+impl<T, const NORMAL: bool> std::iter::FusedIterator for ReversePreorder<'_, T, NORMAL> {}
 
 #[cfg(test)]
 mod tests;

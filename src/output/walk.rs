@@ -64,7 +64,7 @@ impl<'a, I> OutputWalk<'a, I> {
         let next = self
             .xot
             .arena
-            .children_data(element.get())
+            .children_data::<{ crate::compact::SUBSET_ALL }>(element.get())
             .next()
             .map(|(id, value)| (id, arena::live(value)));
         State::Leading {
@@ -163,7 +163,10 @@ where
                             continue;
                         }
                     };
-                    *next = self.xot.arena.get_with_next_sibling(id).1;
+                    *next = match self.xot.arena.get_with_next_sibling(id) {
+                        Ok(found) => found.1,
+                        Err(_) => crate::compact::no_stored_value(),
+                    };
                     return Some((element, output));
                 }
                 State::Close(element) => {
