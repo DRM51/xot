@@ -319,7 +319,7 @@ pub(crate) fn keeps<T>(node_id: NodeId, data: Option<&T>, keep: impl FnOnce(&T) 
 /// The panic of [`live`], for an item of a walk.
 #[cold]
 #[inline(never)]
-fn freed_item() {
+fn freed_item() -> ! {
     unreachable!("Try to access a freed node")
 }
 
@@ -2740,7 +2740,9 @@ impl<'a, T> Iterator for Descendants<'a, T> {
             index1,
             generation: slot.generation,
         };
-        Some((node_id, slot.data()))
+        // no node of this walk is removed: an item that always has its data
+        // lets the caller share the read of a node with this one
+        Some((node_id, Some(live(slot.data()))))
     }
 }
 
@@ -2874,7 +2876,7 @@ impl<'a, T> Iterator for Traverse<'a, T> {
                     generation: slot.generation,
                 };
                 self.next = fast_after_end(slot, index1, self.root);
-                return Some((NodeEdge::End(node_id), slot.data()));
+                return Some((NodeEdge::End(node_id), Some(live(slot.data()))));
             }
             unreachable!("the end of a node without children follows its start");
         }
@@ -2900,7 +2902,7 @@ impl<'a, T> Iterator for Traverse<'a, T> {
                         FastEdge::End(index1)
                     }
                 });
-                Some((NodeEdge::Start(node_id), slot.data()))
+                Some((NodeEdge::Start(node_id), Some(live(slot.data()))))
             }
             FastEdge::End(index1) => {
                 let slot = slot_in(self.chunks, index1.get());
@@ -2913,7 +2915,7 @@ impl<'a, T> Iterator for Traverse<'a, T> {
                     generation: slot.generation,
                 };
                 self.next = fast_after_end(slot, index1, self.root);
-                Some((NodeEdge::End(node_id), slot.data()))
+                Some((NodeEdge::End(node_id), Some(live(slot.data()))))
             }
         }
     }
@@ -2943,7 +2945,7 @@ impl<'a, T> Iterator for Traverse<'a, T> {
                 index1,
                 generation: slot.generation,
             };
-            acc = f(acc, (NodeEdge::End(node_id), slot.data()));
+            acc = f(acc, (NodeEdge::End(node_id), Some(live(slot.data()))));
             next = fast_after_end(slot, index1, self.root);
         }
         while let Some(edge) = next {
@@ -2958,13 +2960,13 @@ impl<'a, T> Iterator for Traverse<'a, T> {
                 generation: slot.generation,
             };
             if let FastEdge::Start(_) = edge {
-                acc = f(acc, (NodeEdge::Start(node_id), slot.data()));
+                acc = f(acc, (NodeEdge::Start(node_id), Some(live(slot.data()))));
                 if let Some(first) = NonZeroU32::new(slot.link[FIRST]) {
                     next = Some(FastEdge::Start(first));
                     continue;
                 }
             }
-            acc = f(acc, (NodeEdge::End(node_id), slot.data()));
+            acc = f(acc, (NodeEdge::End(node_id), Some(live(slot.data()))));
             next = fast_after_end(slot, index1, self.root);
         }
         acc
