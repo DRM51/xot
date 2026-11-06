@@ -162,6 +162,32 @@
 
 ### Features added
 
+- A document can now be parsed into a compact tree: `Xot::parse_compact`,
+  `Xot::parse_with_options` and `Xot::parse_bytes_with_options` with the new
+  `ParseOptions`, and `Xot::is_compact` to tell. A compact tree holds a record
+  of 16 bytes for each node in document order and its text in one place, so it
+  takes less than a third of the memory of a mutable tree, and it is made in
+  less time. A parse accepts and rejects the same documents, with the same
+  errors. A compact tree is read-only:
+
+  - the changes that return a `Result` give `Error::ReadOnly`;
+  - the changes without one panic with the message `a node of a compact tree
+    cannot be changed`: `Xot::set_element_name`, `Xot::namespaces_mut`,
+    `Xot::set_namespace`, `Xot::remove_namespace`, `Xot::attributes_mut`,
+    `Xot::set_attribute`, `Xot::remove_attribute`,
+    `Xot::remove_insignificant_whitespace`, `Xot::deduplicate_namespaces` and
+    the `_mut` accessors;
+  - `Xot::remove` of its document node drops the tree and its memory at once,
+    and does not add to `Xot::dropped_parsed_trees`. Removing any other node
+    gives the read-only error. After that a handle of the tree is
+    `Xot::is_removed`, and any other read of it panics with the message `a node
+    of a removed compact tree`.
+  - `Xot::clone_node` of one of its nodes makes a mutable tree.
+
+  A compact tree has at most 2^29 nodes, and a `Xot` holds at most 2^20 live
+  compact trees and about 2^32 over its life. A document beyond these parses
+  into a mutable tree, and `Xot::compact_stats` counts how often.
+
 - `NodeView` and `Xot::view`: a read of the value of a node by value (see
   the breaking changes). `NodeView::value_type` gives its `ValueType`, and
   `NodeView::to_value` an owned `Value` with what it holds.

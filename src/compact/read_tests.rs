@@ -1,5 +1,5 @@
-//! Every read and walk of a compact copy of a document against the same read
-//! of its parse: the arms have to give the node at the same place.
+//! Every read and walk of a compact parse of a document against the same read
+//! of its mutable parse: the arms have to give the node at the same place.
 
 use crate::{Axis, LevelOrder, Node, NodeEdge, NodeView, Xot};
 
@@ -314,7 +314,7 @@ fn check_document(doc: &str, walk_every: usize) {
     let mut xot = Xot::new();
     let parsed = xot.parse(doc).unwrap();
     assert!(xot.parsed_tree(parsed).is_some(), "{doc}");
-    let copy = xot.compact_copy(parsed);
+    let copy = xot.parse_compact(doc).unwrap();
     let label = if doc.len() < 100 { doc } else { &doc[..100] };
 
     // the nodes of the two forms
@@ -371,7 +371,7 @@ fn a_tree_of_more_than_one_box() {
     let doc = business_document(4000);
     let mut xot = Xot::new();
     let parsed = xot.parse(&doc).unwrap();
-    let copy = xot.compact_copy(parsed);
+    let copy = xot.parse_compact(&doc).unwrap();
     let tree = xot.parsed_tree(copy).unwrap();
     assert!(tree.node_count() > 1 << 16);
     let forms = Forms {
@@ -396,9 +396,8 @@ fn a_tree_of_more_than_one_box() {
 #[test]
 fn two_compact_trees_of_one_size_are_told_apart() {
     let mut xot = Xot::new();
-    let parsed = xot.parse("<a><b/></a>").unwrap();
-    let first = xot.compact_copy(parsed);
-    let second = xot.compact_copy(parsed);
+    let first = xot.parse_compact("<a><b/></a>").unwrap();
+    let second = xot.parse_compact("<a><b/></a>").unwrap();
     assert_ne!(first, second);
     let (a, b) = (
         xot.parsed_tree(first).unwrap(),
@@ -422,7 +421,7 @@ fn a_mutable_handle_stays_out_of_the_compact_branch() {
     let b = xot.new_element(name);
     assert!(!b.get().is_compact());
     assert_eq!(xot.parsed_tree(b), None);
-    let copy = xot.compact_copy(root);
+    let copy = xot.parse_compact("<a/>").unwrap();
     assert_eq!(xot.parsed_tree(b), None);
     assert!(xot.parsed_tree(copy).is_some());
 }
@@ -439,8 +438,7 @@ fn panic_message(read: impl FnOnce()) -> String {
 #[test]
 fn a_read_of_a_stored_value_names_its_panic() {
     let mut xot = Xot::new();
-    let parsed = xot.parse("<a/>").unwrap();
-    let copy = xot.compact_copy(parsed);
+    let copy = xot.parse_compact("<a/>").unwrap();
     assert_eq!(
         panic_message(|| {
             xot.arena.get(copy.get());
@@ -452,11 +450,9 @@ fn a_read_of_a_stored_value_names_its_panic() {
 #[test]
 fn a_node_of_a_removed_tree_is_removed_and_names_its_panic() {
     let mut xot = Xot::new();
-    let parsed = xot.parse("<a><b/></a>").unwrap();
-    let copy = xot.compact_copy(parsed);
-    let key = copy.get().generation();
+    let copy = xot.parse_compact("<a><b/></a>").unwrap();
     assert!(!xot.is_removed(copy));
-    assert!(xot.arena.remove_compact(key));
+    xot.remove(copy).unwrap();
     assert!(xot.is_removed(copy));
     assert_eq!(
         panic_message(|| {
@@ -477,7 +473,7 @@ fn a_node_of_a_removed_tree_is_removed_and_names_its_panic() {
         "a node of a removed compact tree"
     );
     // the slot takes another tree, and the old handle stays out of it
-    let again = xot.compact_copy(parsed);
+    let again = xot.parse_compact("<a><b/></a>").unwrap();
     assert_eq!(again.get().index1(), copy.get().index1());
     assert_ne!(again, copy);
     assert!(xot.is_removed(copy));
@@ -491,7 +487,7 @@ fn the_string_value_as_a_reader_of_views_and_texts_gets_it() {
     let doc = business_document(5);
     let mut xot = Xot::new();
     let parsed = xot.parse(&doc).unwrap();
-    let copy = xot.compact_copy(parsed);
+    let copy = xot.parse_compact(&doc).unwrap();
     let joined = |node: Node| {
         xot.descendants(node)
             .filter_map(|node| xot.text_str_any(node))

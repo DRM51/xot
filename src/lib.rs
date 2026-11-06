@@ -63,8 +63,6 @@
 
 mod access;
 mod arena;
-// Only a copy made for tests and measurements makes a compact tree so far.
-#[allow(dead_code)]
 mod compact;
 mod creation;
 mod dtd;
@@ -98,7 +96,7 @@ pub use levelorder::LevelOrder;
 pub use nodemap::{
     Attributes, Entry, MutableAttributes, MutableNamespaces, MutableNodeMap, Namespaces, NodeMap,
 };
-pub use parse::{Span, SpanInfo, SpanInfoKey};
+pub use parse::{CompactStats, ParseOptions, Span, SpanInfo, SpanInfoKey};
 pub use parsedtree::ParsedTree;
 pub use serialize::Html5;
 pub use xmlvalue::{

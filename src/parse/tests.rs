@@ -320,6 +320,8 @@ impl RecordingSink {
 }
 
 impl TreeSink for RecordingSink {
+    type Done = Node;
+
     fn document(&mut self, xot: &mut Xot) -> NodeId {
         let node = self.inner.document(xot);
         self.record(Event::Document(node));
@@ -387,9 +389,15 @@ impl TreeSink for RecordingSink {
         self.record(Event::Close(element));
     }
 
-    fn complete(&mut self, xot: &mut Xot, document: NodeId) {
-        self.inner.complete(xot, document);
+    fn complete(
+        &mut self,
+        xot: &mut Xot,
+        document: NodeId,
+        id_nodes: ahash::HashMap<String, NodeId>,
+    ) -> Node {
+        let done = self.inner.complete(xot, document, id_nodes);
         self.record(Event::Complete(document));
+        done
     }
 
     fn abandon(&mut self, xot: &mut Xot) {
@@ -684,6 +692,8 @@ impl DetachedSink {
 }
 
 impl TreeSink for DetachedSink {
+    type Done = Node;
+
     fn document(&mut self, _xot: &mut Xot) -> NodeId {
         self.next_id()
     }
@@ -718,7 +728,14 @@ impl TreeSink for DetachedSink {
 
     fn close_element(&mut self, _xot: &mut Xot, _element: NodeId) {}
 
-    fn complete(&mut self, _xot: &mut Xot, _document: NodeId) {}
+    fn complete(
+        &mut self,
+        _xot: &mut Xot,
+        document: NodeId,
+        _id_nodes: ahash::HashMap<String, NodeId>,
+    ) -> Node {
+        Node::new(document)
+    }
 
     fn abandon(&mut self, _xot: &mut Xot) {}
 }

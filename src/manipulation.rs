@@ -1,4 +1,5 @@
 use crate::arena::{self, NodeEdge as ArenaNodeEdge};
+use crate::compact;
 use crate::unpretty::remove_insignificant_whitespace;
 use crate::xotdata::{Node, Xot};
 use crate::{xmlname, MutableAttributes, MutableNamespaces, NamespaceId, PrefixId};
@@ -35,6 +36,13 @@ use crate::xmlvalue::{Value, ValueCategory, ValueType};
 /// You can disable and enable text consolidation using
 /// [`Xot::set_text_consolidation`].
 ///
+/// A [compact tree](crate::ParseOptions#compact-trees) is read-only. Each of
+/// these methods that returns a `Result` gives
+/// [`Error::ReadOnly`](crate::Error::ReadOnly) for one of its nodes, and each
+/// of them without a `Result` panics for it, with the message "a node of a
+/// compact tree cannot be changed". So does each `_mut` accessor. The only
+/// change of a compact tree is [`Xot::remove`] of its document node.
+///
 /// Text node consolidation example:
 /// ```rust
 /// use xot::Xot;
@@ -61,6 +69,25 @@ use crate::xmlvalue::{Value, ValueCategory, ValueType};
 /// # Ok::<(), xot::Error>(())
 /// ```
 impl Xot {
+    /// The read-only error if `node` is a node of a compact tree. Each change
+    /// with a `Result` makes this test once when it starts.
+    #[inline(always)]
+    pub(crate) fn check_changeable(&self, node: Node) -> Result<(), Error> {
+        if node.get().is_compact() {
+            return Err(Error::ReadOnly(node));
+        }
+        Ok(())
+    }
+
+    /// The panic of a change without a `Result` if `node` is a node of a
+    /// compact tree.
+    #[inline(always)]
+    pub(crate) fn assert_changeable(&self, node: Node) {
+        if node.get().is_compact() {
+            compact::read_only();
+        }
+    }
+
     /// Append a child to the end of the children of the given parent.
     ///
     /// It is now the new last node of the parent.
@@ -90,6 +117,8 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn append(&mut self, parent: Node, child: Node) -> Result<(), Error> {
+        self.check_changeable(parent)?;
+        self.check_changeable(child)?;
         self.add_structure_check(Some(parent), child)?;
         self.remove_consolidate_text_nodes(self.previous_sibling(child), self.next_sibling(child));
         if self.add_consolidate_text_nodes(child, self.last_child(parent), None) {
@@ -143,6 +172,8 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn append_namespace_node(&mut self, parent: Node, child: Node) -> Result<Node, Error> {
+        self.check_changeable(parent)?;
+        self.check_changeable(child)?;
         if !self.is_element(parent) {
             return Err(Error::InvalidOperation(
                 "Cannot add namespace node to non-element node".to_string(),
@@ -181,6 +212,7 @@ impl Xot {
         parent: Node,
         namespace: &xmlname::CreateNamespace,
     ) -> Result<Node, Error> {
+        self.check_changeable(parent)?;
         let child = self.new_namespace_node(namespace.prefix_id(), namespace.namespace_id());
         self.append_namespace_node(parent, child)
     }
@@ -228,6 +260,8 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn append_attribute_node(&mut self, parent: Node, child: Node) -> Result<Node, Error> {
+        self.check_changeable(parent)?;
+        self.check_changeable(child)?;
         if !self.is_element(parent) {
             return Err(Error::InvalidOperation(
                 "Cannot add attribute node to non-element node".to_string(),
@@ -251,6 +285,8 @@ impl Xot {
     /// Returns the node that was appended or, in case of attributes or
     /// namespaces that already existed, updated.
     pub fn any_append(&mut self, parent: Node, child: Node) -> Result<Node, Error> {
+        self.check_changeable(parent)?;
+        self.check_changeable(child)?;
         match self.value_type(child) {
             ValueType::Namespace => self.append_namespace_node(parent, child),
             ValueType::Attribute => self.append_attribute_node(parent, child),
@@ -277,6 +313,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn append_text(&mut self, parent: Node, text: &str) -> Result<(), Error> {
+        self.check_changeable(parent)?;
         let text_node_id = self.new_text(text);
         self.append(parent, text_node_id)?;
         Ok(())
@@ -303,6 +340,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn append_element(&mut self, parent: Node, name_id: NameId) -> Result<(), Error> {
+        self.check_changeable(parent)?;
         let element_node_id = self.new_element(name_id);
         self.append(parent, element_node_id)?;
         Ok(())
@@ -310,6 +348,7 @@ impl Xot {
 
     /// Append a comment node to a parent node given comment text.
     pub fn append_comment(&mut self, parent: Node, comment: &str) -> Result<(), Error> {
+        self.check_changeable(parent)?;
         let comment_node_id = self.new_comment(comment);
         self.append(parent, comment_node_id)?;
         Ok(())
@@ -322,6 +361,7 @@ impl Xot {
         target: NameId,
         data: Option<&str>,
     ) -> Result<(), Error> {
+        self.check_changeable(parent)?;
         let pi_node_id = self.new_processing_instruction(target, data);
         self.append(parent, pi_node_id)?;
         Ok(())
@@ -331,6 +371,8 @@ impl Xot {
     ///
     /// It is now the new first node of the parent.
     pub fn prepend(&mut self, parent: Node, child: Node) -> Result<(), Error> {
+        self.check_changeable(parent)?;
+        self.check_changeable(child)?;
         self.add_structure_check(Some(parent), child)?;
         self.remove_consolidate_text_nodes(self.previous_sibling(child), self.next_sibling(child));
         if self.add_consolidate_text_nodes(child, None, self.first_child(parent)) {
@@ -371,6 +413,8 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn insert_after(&mut self, reference_node: Node, new_sibling: Node) -> Result<(), Error> {
+        self.check_changeable(reference_node)?;
+        self.check_changeable(new_sibling)?;
         self.add_structure_check(self.parent(reference_node), new_sibling)?;
         self.remove_consolidate_text_nodes(
             self.previous_sibling(new_sibling),
@@ -390,6 +434,8 @@ impl Xot {
 
     /// Insert a new sibling before a reference node.
     pub fn insert_before(&mut self, reference_node: Node, new_sibling: Node) -> Result<(), Error> {
+        self.check_changeable(reference_node)?;
+        self.check_changeable(new_sibling)?;
         self.add_structure_check(self.parent(reference_node), new_sibling)?;
         self.remove_consolidate_text_nodes(
             self.previous_sibling(new_sibling),
@@ -430,6 +476,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn detach(&mut self, node: Node) -> Result<(), Error> {
+        self.check_changeable(node)?;
         let Some((prev_node, next_node)) = self.normal_siblings(node) else {
             self.arena.detach(node.get());
             return Ok(());
@@ -463,6 +510,9 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn remove(&mut self, node: Node) -> Result<(), Error> {
+        if node.get().is_compact() {
+            return self.remove_compact(node);
+        }
         let Some((prev_node, next_node)) = self.normal_siblings(node) else {
             self.arena.remove_subtree(node.get());
             return Ok(());
@@ -472,9 +522,26 @@ impl Xot {
         Ok(())
     }
 
+    /// Remove the document node of a compact tree: the tree goes, with its
+    /// memory. Any other node of the tree stays, with the read-only error.
+    ///
+    /// Panics if the tree of the document node is removed already.
+    #[cold]
+    #[inline(never)]
+    fn remove_compact(&mut self, node: Node) -> Result<(), Error> {
+        let node_id = node.get();
+        if node_id.index1() != compact::FIRST_INDEX1 {
+            return Err(Error::ReadOnly(node));
+        }
+        if !self.arena.compact_mut().remove(node_id.generation()) {
+            compact::removed_tree();
+        }
+        Ok(())
+    }
+
     /// Set the element name of a node.
     ///
-    /// If this node is not an element, panic.
+    /// If this node is not an element or is in a compact tree, panic.
     pub fn set_element_name(&mut self, node: Node, name_id: NameId) {
         match self.value_mut(node) {
             Value::Element(element) => {
@@ -486,7 +553,7 @@ impl Xot {
 
     /// Mutable namespaces accessor.
     ///
-    /// Panics if called on a non-element.
+    /// Panics if called on a non-element, or on a node of a compact tree.
     ///
     /// Use this to set namespace prefix declarations on an element. You use a
     /// hashmap-like API:
@@ -503,6 +570,7 @@ impl Xot {
     /// assert_eq!(xot.to_string(root).unwrap(), r#"<p xmlns:foo="FOO">Example</p>"#);
     /// ```
     pub fn namespaces_mut(&mut self, node: Node) -> MutableNamespaces<'_> {
+        self.assert_changeable(node);
         if !self.is_element(node) {
             panic!("Node is not an element, so cannot set namespaces");
         }
@@ -512,21 +580,23 @@ impl Xot {
 
     /// Set namespace for a prefix on an element.
     ///
-    /// Note that if this is invoked on a non-element it's going to panic.
+    /// Note that if this is invoked on a non-element or on a node of a compact
+    /// tree it's going to panic.
     pub fn set_namespace(&mut self, node: Node, prefix: PrefixId, ns: NamespaceId) {
         self.namespaces_mut(node).insert(prefix, ns);
     }
 
     /// Remove namespace for an element, if it exists
     ///
-    /// Note that if this is invoked on a non-element it's going to panic.
+    /// Note that if this is invoked on a non-element or on a node of a compact
+    /// tree it's going to panic.
     pub fn remove_namespace(&mut self, node: Node, prefix: PrefixId) {
         self.namespaces_mut(node).remove(prefix);
     }
 
     /// Mutable attributes accessor
     ///
-    /// Panics if called on a non-element.
+    /// Panics if called on a non-element, or on a node of a compact tree.
     ///
     /// Use this if you want to set an attribute on an element. You use a
     /// hashmap-like API:
@@ -542,6 +612,7 @@ impl Xot {
     /// assert_eq!(xot.to_string(root).unwrap(), r#"<p a="A">Example</p>"#);
     /// ```
     pub fn attributes_mut(&mut self, node: Node) -> MutableAttributes<'_> {
+        self.assert_changeable(node);
         if !self.is_element(node) {
             panic!("Node is not an element, so cannot set attributes");
         }
@@ -550,14 +621,16 @@ impl Xot {
 
     /// Set attribute on an element.
     ///
-    /// Note that if this is invoked on a non-element it's going to panic.
+    /// Note that if this is invoked on a non-element or on a node of a compact
+    /// tree it's going to panic.
     pub fn set_attribute(&mut self, node: Node, name: NameId, value: impl Into<String>) {
         self.attributes_mut(node).insert(name, value.into());
     }
 
     /// Remove attribute from an element, if it exists
     ///
-    /// Note that if this is invoked on a non-element it's going to panic.
+    /// Note that if this is invoked on a non-element or on a node of a compact
+    /// tree it's going to panic.
     pub fn remove_attribute(&mut self, node: Node, name: NameId) {
         self.attributes_mut(node).remove(name);
     }
@@ -566,6 +639,10 @@ impl Xot {
     ///
     /// The cloned nodes are not attached to anything. If you clone a document
     /// node, you clone the whole document (or fragment).
+    ///
+    /// The clone of a node of a compact tree is a mutable tree with new nodes,
+    /// which never equal those of the source. It is the way to change a
+    /// document that was parsed into a compact tree.
     ///
     /// This does not include any namespace prefix information defined in any
     /// ancestors of the cloned node. If you want to preserve such prefix
@@ -820,6 +897,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn element_unwrap(&mut self, node: Node) -> Result<(), Error> {
+        self.check_changeable(node)?;
         if !self.is_element(node) {
             return Err(Error::InvalidOperation(
                 "Cannot unwrap non-element nodes".to_string(),
@@ -879,6 +957,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn element_wrap(&mut self, node: Node, name_id: NameId) -> Result<Node, Error> {
+        self.check_changeable(node)?;
         if self.is_document(node) {
             return Err(Error::InvalidOperation(
                 "Cannot wrap document node".to_string(),
@@ -941,6 +1020,8 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn replace(&mut self, replaced_node: Node, replacing_node: Node) -> Result<(), Error> {
+        self.check_changeable(replaced_node)?;
+        self.check_changeable(replacing_node)?;
         if self.is_document(replaced_node) {
             return Err(Error::InvalidOperation(
                 "Cannot replace document node".to_string(),
@@ -1012,7 +1093,10 @@ impl Xot {
     /// here we employ the following one: a text node can be removed if
     /// it contains only whitespace and has no text sibling that contains
     /// non-whitespace text.
+    ///
+    /// Panics if called on a node of a compact tree.
     pub fn remove_insignificant_whitespace(&mut self, node: Node) {
+        self.assert_changeable(node);
         remove_insignificant_whitespace(self, node);
     }
 

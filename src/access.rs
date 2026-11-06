@@ -1,5 +1,5 @@
 use crate::arena::{self, NodeEdge as ArenaNodeEdge, NodeId};
-use crate::compact::{SUBSET_ABNORMAL, SUBSET_ALL, SUBSET_ATTRIBUTES, SUBSET_NORMAL};
+use crate::compact::{self, SUBSET_ABNORMAL, SUBSET_ALL, SUBSET_ATTRIBUTES, SUBSET_NORMAL};
 use crate::error::Error;
 use crate::levelorder::{level_order_traverse, LevelOrder};
 use crate::nodemap::{Attributes, Namespaces};
@@ -297,6 +297,21 @@ impl Xot {
     #[inline]
     pub fn is_removed(&self, node: Node) -> bool {
         self.arena.is_removed(node.get())
+    }
+
+    /// Whether a node is a node of a compact tree, which is read-only (see
+    /// [`ParseOptions`](crate::ParseOptions#compact-trees)).
+    ///
+    /// ```rust
+    /// let mut xot = xot::Xot::new();
+    /// let mutable = xot.parse("<p/>").unwrap();
+    /// let compact = xot.parse_compact("<p/>").unwrap();
+    /// assert!(!xot.is_compact(mutable));
+    /// assert!(xot.is_compact(compact));
+    /// ```
+    #[inline]
+    pub fn is_compact(&self, node: Node) -> bool {
+        node.get().is_compact()
     }
 
     /// Get parent node.
@@ -1012,6 +1027,10 @@ impl Xot {
     ///
     /// If that id does not exist, returns [`None`].
     pub fn xml_id_node(&self, document_node: Node, value: &str) -> Option<Node> {
+        let document = document_node.get();
+        if document.is_compact() {
+            return compact::xml_id_arm(self.arena.compact(), document, value).map(Node::new);
+        }
         let value_nodes = self.id_nodes_map.get(&document_node.get())?;
         value_nodes.get(value).map(|node_id| Node::new(*node_id))
     }

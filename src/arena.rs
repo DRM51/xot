@@ -601,25 +601,22 @@ impl<T> Arena<T> {
     }
 
     /// The compact trees.
-    #[cfg(any(test, feature = "compact-copy"))]
     #[inline(always)]
     pub(crate) fn compact(&self) -> &Registry {
         &self.compact
     }
 
-    /// Remove the compact tree with `key`; `false` if there is none.
-    #[cfg(test)]
-    pub(crate) fn remove_compact(&mut self, key: u32) -> bool {
-        self.compact.remove(key)
+    /// The compact trees, to change.
+    #[inline]
+    pub(crate) fn compact_mut(&mut self) -> &mut Registry {
+        &mut self.compact
     }
 
-    /// Add a compact tree, and return the handle of its root.
-    ///
-    /// Panics if the registry has no room.
-    #[cfg(any(test, feature = "compact-copy"))]
-    pub(crate) fn add_compact(&mut self, tree: compact::CompactTree) -> NodeId {
-        let key = self.compact.add(tree).expect("the registry has room");
-        NodeId::compact(compact::FIRST_INDEX1, key)
+    /// Add a compact tree, and return the handle of its root; `None` if the
+    /// registry has no room.
+    pub(crate) fn add_compact(&mut self, tree: compact::CompactTree) -> Option<NodeId> {
+        let key = self.compact.add(tree)?;
+        Some(NodeId::compact(compact::FIRST_INDEX1, key))
     }
 
     /// The slot at the position `index1 - 1`, to change; `index1` is not 0.
@@ -1080,10 +1077,15 @@ impl<T> Arena<T> {
 
     /// The data of the node in the slot of `node_id`, to change.
     ///
-    /// Panics if that node is removed.
+    /// Panics if that node is removed, or is a node of a compact tree, which
+    /// the comparison of the read of the slot finds.
     #[inline]
     pub(crate) fn get_mut(&mut self, node_id: NodeId) -> &mut T {
-        match &mut self.slot_mut(node_id.index1.get()).data {
+        let (chunk, place) = place(node_id.index1.get());
+        let Some(chunk) = self.chunks.get_mut(chunk as usize) else {
+            compact::read_only()
+        };
+        match &mut chunk.slots[place].data {
             SlotData::Live(data) => data,
             SlotData::Free(_) => unreachable!("Try to access a freed node"),
         }

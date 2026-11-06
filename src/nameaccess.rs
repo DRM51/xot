@@ -612,6 +612,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn create_missing_prefixes(&mut self, node: Node) -> Result<(), Error> {
+        self.check_changeable(node)?;
         let node = if self.is_document(node) {
             self.document_element(node).unwrap()
         } else {
@@ -739,7 +740,10 @@ impl Xot {
     /// assert_eq!(xot.to_string(root)?, r#"<ns:doc xmlns:ns="http://example.com"><ns:a/></ns:doc>"#);
     /// # Ok::<(), xot::Error>(())
     /// ```
+    ///
+    /// Panics if called on a node of a compact tree.
     pub fn deduplicate_namespaces(&mut self, node: Node) {
+        self.assert_changeable(node);
         let mut fullname_serializer = FullnameSerializer::new(self, vec![]);
         let mut fixup_nodes = Vec::new();
         let mut deduplicate_tracker = DeduplicateTracker::new();

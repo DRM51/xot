@@ -15,9 +15,9 @@ keywords = ["xml", "tree", "dom"]
 proptest = ["dep:proptest"]
 serde = ["dep:serde"]
 icu = ["dep:icu"]
-# For measurements of compact trees until a parse can make one: goes away then.
-compact-copy = []
-compact-arm-count = ["compact-copy"]
+# For measurements of compact trees until the public reads serve them.
+compact-reads = []
+compact-arm-count = ["compact-reads"]
 
 [package.metadata.docs.rs]
 all-features = true

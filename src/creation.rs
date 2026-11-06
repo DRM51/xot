@@ -64,6 +64,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn new_document_with_element(&mut self, node: Node) -> Result<Node, Error> {
+        self.check_changeable(node)?;
         if !self.is_element(node) {
             return Err(Error::InvalidOperation(
                 "You must supply an element node".to_string(),

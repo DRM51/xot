@@ -22,7 +22,10 @@ use crate::NameId;
 /// value: [`Text`], [`Comment`], [`ProcessingInstruction`] and [`Attribute`]
 /// are not `Copy`, and the reads give string slices or views instead of
 /// these values, so their setters cannot reach a copy by mistake. None of
-/// the `_mut` accessors returns an [`Error`](crate::Error).
+/// the `_mut` accessors returns an [`Error`](crate::Error), and each panics
+/// for a node of a [compact tree](crate::ParseOptions#compact-trees), which
+/// has no stored value and cannot be changed, with the message "a node of a
+/// compact tree cannot be changed".
 impl Xot {
     /// Read the value of this node, by value.
     ///
@@ -63,6 +66,8 @@ impl Xot {
     }
 
     /// Mutable access to the XML value for this node.
+    ///
+    /// Panics for a node of a compact tree.
     ///
     /// ```rust
     /// use xot::{Xot, Value};
@@ -385,6 +390,7 @@ impl Xot {
     /// # Ok::<(), xot::Error>(())
     /// ```
     pub fn text_content_mut(&mut self, node: Node) -> Option<&mut Text> {
+        self.assert_changeable(node);
         if let Some(child) = self.first_child(node) {
             if self.next_sibling(child).is_some() {
                 return None;

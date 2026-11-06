@@ -4,6 +4,7 @@ use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use xmlparser::{ElementEnd, EntityDefinition, ExternalId, StrSpan, Token, Tokenizer};
 
 use crate::arena::NodeId;
+use crate::compact::CompactSink;
 use crate::dtd;
 use crate::encoding::decode;
 use crate::entity::{normalize_line_ends, parse_attribute_in, parse_text_in};
@@ -166,6 +167,9 @@ fn is_changed_by_token_normalization(value: &str) -> bool {
 /// a sink that does not store its nodes in the arena gives ids of its own,
 /// which the reads of a `Xot` can tell from those of the arena.
 pub(crate) trait TreeSink {
+    /// What a parse into this sink gives when it does not fail.
+    type Done;
+
     /// The document node, which comes first.
     fn document(&mut self, xot: &mut Xot) -> NodeId;
 
@@ -210,8 +214,13 @@ pub(crate) trait TreeSink {
     fn close_element(&mut self, xot: &mut Xot, element: NodeId);
 
     /// The parse did not fail: `document`, the document node, is complete
-    /// and checked.
-    fn complete(&mut self, xot: &mut Xot, document: NodeId);
+    /// and checked, and `id_nodes` holds the element with each `xml:id` value.
+    fn complete(
+        &mut self,
+        xot: &mut Xot,
+        document: NodeId,
+        id_nodes: HashMap<String, NodeId>,
+    ) -> Self::Done;
 
     /// The parse failed: nothing that it made is part of a document.
     fn abandon(&mut self, xot: &mut Xot);
@@ -236,6 +245,8 @@ impl MutableSink {
 }
 
 impl TreeSink for MutableSink {
+    type Done = Node;
+
     #[inline]
     fn document(&mut self, xot: &mut Xot) -> NodeId {
         self.fresh = xot.arena.fresh_start();
@@ -315,8 +326,15 @@ impl TreeSink for MutableSink {
     fn close_element(&mut self, _xot: &mut Xot, _element: NodeId) {}
 
     #[inline]
-    fn complete(&mut self, xot: &mut Xot, document: NodeId) {
+    fn complete(
+        &mut self,
+        xot: &mut Xot,
+        document: NodeId,
+        id_nodes: HashMap<String, NodeId>,
+    ) -> Node {
+        xot.id_nodes_map.insert(document, id_nodes);
         xot.keep_parsed(self.fresh, Node::new(document));
+        Node::new(document)
     }
 
     /// The nodes made stay where they are, in a tree that nothing refers to,
@@ -714,13 +732,10 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
         }
     }
 
-    /// The parse did not fail: the document node, with its `xml:id` map in
-    /// `xot`.
-    fn complete(mut self, xot: &mut Xot) -> Node {
-        let document = self.tree;
-        xot.id_nodes_map.insert(document, self.id_nodes);
-        self.sink.complete(xot, document);
-        Node::new(document)
+    /// The parse did not fail: the sink gets the document node and its
+    /// `xml:id` map.
+    fn complete(mut self, xot: &mut Xot) -> S::Done {
+        self.sink.complete(xot, self.tree, self.id_nodes)
     }
 
     /// The parse failed: the sink abandons what it made.
@@ -1436,7 +1451,7 @@ impl Xot {
         xml: &str,
         recorder: &mut R,
         sink: S,
-    ) -> Result<Node, ParseError> {
+    ) -> Result<S::Done, ParseError> {
         let builder = self._parse(tokenizer, xml, recorder, sink)?;
         if let Err(error) = builder.check_document(xml, recorder) {
             builder.abandon(self);
@@ -1476,7 +1491,7 @@ impl Xot {
         xml: &str,
         recorder: &mut R,
         sink: S,
-    ) -> Result<Node, ParseError> {
+    ) -> Result<S::Done, ParseError> {
         let tokenizer = Tokenizer::from_fragment(xml, 0..xml.len());
         let builder = self._parse(tokenizer, xml, recorder, sink)?;
         if !builder.is_current_node_document() {
@@ -1792,6 +1807,191 @@ impl Xot {
     pub fn parse_bytes(&mut self, bytes: &[u8]) -> Result<Node, ParseError> {
         let xml = decode(bytes)?;
         self.parse(&xml)
+    }
+
+    /// What this `Xot` did with compact trees so far.
+    ///
+    /// ```rust
+    /// let mut xot = xot::Xot::new();
+    /// let document = xot.parse_compact("<p/>").unwrap();
+    /// assert_eq!(xot.compact_stats().trees, 1);
+    /// xot.remove(document).unwrap();
+    /// assert_eq!(xot.compact_stats().trees, 0);
+    /// assert_eq!(xot.compact_stats().fallbacks, 0);
+    /// ```
+    pub fn compact_stats(&self) -> CompactStats {
+        let registry = self.arena.compact();
+        CompactStats {
+            trees: registry.trees(),
+            slots: registry.slots(),
+            fallbacks: registry.fallbacks(),
+        }
+    }
+
+    /// Parse a string containing XML into a document node of a compact tree.
+    ///
+    /// The result reads as the result of [`Xot::parse`] does, and the same
+    /// documents fail with the same errors, but the tree is read-only and
+    /// takes much less memory and time to make. See [`ParseOptions`].
+    ///
+    /// ```rust
+    /// use xot::Xot;
+    ///
+    /// let mut xot = Xot::new();
+    /// let document = xot.parse_compact("<hello>world</hello>")?;
+    /// assert!(xot.is_compact(document));
+    ///
+    /// let hello = xot.first_child(document).unwrap();
+    /// let world = xot.first_child(hello).unwrap();
+    /// assert!(xot.next_sibling(world).is_none());
+    ///
+    /// // to change it, make a copy
+    /// let text = xot.new_text("!");
+    /// assert!(matches!(xot.append(hello, text), Err(xot::Error::ReadOnly(_))));
+    /// # Ok::<(), xot::Error>(())
+    /// ```
+    pub fn parse_compact(&mut self, xml: &str) -> Result<Node, ParseError> {
+        self.parse_with_options(xml, ParseOptions::new().compact(true))
+    }
+
+    /// Parse a string containing XML as `options` says: as a document or as a
+    /// fragment (see [`Xot::parse_fragment`]), into a mutable or a compact
+    /// tree.
+    ///
+    /// ```rust
+    /// use xot::{ParseOptions, Xot};
+    ///
+    /// let mut xot = Xot::new();
+    /// let options = ParseOptions::new().compact(true).fragment(true);
+    /// let document = xot.parse_with_options("one<b/>two", options)?;
+    /// assert!(xot.is_compact(document));
+    /// assert_eq!(xot.children(document).count(), 3);
+    /// # Ok::<(), xot::Error>(())
+    /// ```
+    pub fn parse_with_options(
+        &mut self,
+        xml: &str,
+        options: ParseOptions,
+    ) -> Result<Node, ParseError> {
+        if !options.compact {
+            return if options.fragment {
+                self.parse_fragment(xml)
+            } else {
+                self.parse(xml)
+            };
+        }
+        // a document that a compact tree has no room for parses mutable
+        if self.arena.compact().has_room() {
+            let mut spans = ErrorSpans::default();
+            let sink = CompactSink::new();
+            let compact = if options.fragment {
+                self.parse_fragment_document(xml, &mut spans, sink)?
+            } else {
+                self.parse_tokens_as_document(Tokenizer::from(xml), xml, &mut spans, sink)?
+            };
+            if let Some(document) = compact {
+                return Ok(document);
+            }
+        }
+        self.arena.compact_mut().count_fallback();
+        self.parse_with_options(xml, options.compact(false))
+    }
+
+    /// Parse bytes containing XML as `options` says. They are decoded as
+    /// [`Xot::parse_bytes`] decodes them, and then parsed as
+    /// [`Xot::parse_with_options`] parses a string.
+    ///
+    /// ```rust
+    /// use xot::{ParseOptions, Xot};
+    ///
+    /// let mut xot = Xot::new();
+    /// let options = ParseOptions::new().compact(true);
+    /// let document = xot.parse_bytes_with_options(b"<hello/>", options)?;
+    /// assert!(xot.is_compact(document));
+    /// # Ok::<(), xot::Error>(())
+    /// ```
+    pub fn parse_bytes_with_options(
+        &mut self,
+        bytes: &[u8],
+        options: ParseOptions,
+    ) -> Result<Node, ParseError> {
+        let xml = decode(bytes)?;
+        self.parse_with_options(&xml, options)
+    }
+}
+
+/// How [`Xot::parse_with_options`] and [`Xot::parse_bytes_with_options`] parse.
+///
+/// By default they parse as [`Xot::parse`] does: a document, into a mutable
+/// tree.
+///
+/// # Compact trees
+///
+/// With [`ParseOptions::compact`] the nodes go into a compact tree: a record
+/// of 16 bytes for each node in document order, and the text in one place. It
+/// takes about a third of the memory of a mutable tree, and less time to make.
+/// Every read and walk of a `Xot` gives the same for it as for a mutable
+/// parse of the same text, and a parse fails where the other fails, with the
+/// same error. These are the differences:
+///
+/// - A compact tree is read-only. A change that returns a `Result` gives
+///   [`Error::ReadOnly`](crate::Error::ReadOnly). A change without a `Result`
+///   panics, as its documentation says. To change a document, change its copy:
+///   [`Xot::clone_node`] of a compact node makes a mutable tree with new nodes,
+///   which never equal those of the source.
+/// - [`Xot::remove`] of the document node drops the whole tree and its memory
+///   at once. Removing any other node of the tree gives the read-only error.
+/// - After that, [`Xot::is_removed`] of a handle of the tree is true and any
+///   other read of it panics, by name.
+///   A removal does not add to [`Xot::dropped_parsed_trees`].
+/// - Reads that take several steps cost a little more than in a mutable tree,
+///   such as [`Xot::next_sibling`] and [`Xot::parent`]; a few take as many steps
+///   as the tree is deep there, such as [`Xot::previous_sibling`] and
+///   [`Xot::last_child`].
+/// - A handle prints and hashes differently from that of a mutable tree.
+///
+/// A compact tree has at most 2^29 nodes, and a `Xot` holds at most 2^20 live
+/// compact trees and about 2^32 over its life. A document beyond any of these
+/// parses into a mutable tree; [`Xot::compact_stats`] counts how often, and
+/// [`Xot::is_compact`] tells for each result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    compact: bool,
+    fragment: bool,
+}
+
+/// What a `Xot` did with compact trees, as [`Xot::compact_stats`] tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompactStats {
+    /// The live compact trees.
+    pub trees: usize,
+    /// The slots of the registry of compact trees. A removed tree frees its
+    /// slot for the next tree; a slot retires after 4,095 trees, so this grows
+    /// with the number of trees that were parsed by one in 4,095.
+    pub slots: usize,
+    /// The documents that were asked for as compact trees and parsed into
+    /// mutable trees, as they did not fit: see [`ParseOptions`].
+    pub fallbacks: u64,
+}
+
+impl ParseOptions {
+    /// Parse a document into a mutable tree.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether to parse into a compact tree, which is read-only.
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    /// Whether to parse a fragment instead of a document, as
+    /// [`Xot::parse_fragment`] does.
+    pub fn fragment(mut self, fragment: bool) -> Self {
+        self.fragment = fragment;
+        self
     }
 }
 

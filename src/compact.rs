@@ -9,6 +9,10 @@
 //! after its record, up to the end of its subtree, which the record holds, and
 //! a tree needs no link to a child or a sibling.
 //!
+//! The text of the text nodes sits in one [`Buffer`], in document order; the
+//! attribute values, comments and processing instruction data in another.
+//! [`sink::CompactSink`] builds a tree during a parse.
+//!
 //! A [`Registry`], in the arena, holds the compact trees of a `Xot`.
 //! It finds a tree from a key in O(1): 20 bits for a slot of the registry and
 //! 12 for the number of times that slot has been used, starting at 1. A key
@@ -18,18 +22,21 @@
 //! life.
 use std::fmt;
 
-#[cfg(any(test, feature = "compact-copy"))]
 use ahash::HashMap;
 
 use crate::arena::{NodeEdge, NodeId, FIRST, NEXT, PARENT, PREVIOUS};
 use crate::parsedtree::ParsedTree;
-#[cfg(any(test, feature = "compact-copy"))]
+#[cfg(any(test, feature = "compact-reads"))]
 use crate::{
     id::IdIndex,
     xmlvalue::{NodeView, Value},
     xotdata::{Node, Xot},
     NameId, NamespaceId, PrefixId,
 };
+
+mod sink;
+
+pub(crate) use sink::CompactSink;
 
 /// The bits of [`Record::end_kind`] below the kind.
 pub(crate) const KIND_SHIFT: u32 = 29;
@@ -119,6 +126,12 @@ impl Record {
         self.end_kind & END_MASK
     }
 
+    /// The subtree of the node ends at `end`.
+    #[inline(always)]
+    fn set_end(&mut self, end: u32) {
+        self.end_kind = (self.end_kind & !END_MASK) | end;
+    }
+
     /// The number of namespace and attribute nodes after this node: [`Record::b`]
     /// of an element, 0 for the others.
     #[inline(always)]
@@ -136,6 +149,148 @@ const BOX_BITS: u32 = 16;
 const BOX_LEN: usize = 1 << BOX_BITS;
 const BOX_MASK: u32 = (1 << BOX_BITS) - 1;
 
+/// The first two chunks of a [`Buffer`] hold 2^`CHUNK_BITS` bytes each.
+const CHUNK_BITS: u32 = 10;
+/// The chunks of a [`Buffer`] when each of its places is in use.
+const MAX_CHUNKS: usize = (32 - CHUNK_BITS) as usize + 1;
+
+/// The room of the chunk `chunk` of a [`Buffer`]: each chunk has the room
+/// that those before it have together, from the second on, so places of 32
+/// bits reach them all.
+#[inline(always)]
+const fn chunk_size(chunk: usize) -> usize {
+    1usize << (CHUNK_BITS as usize + chunk.saturating_sub(1))
+}
+
+/// The place in a [`Buffer`] of the first byte of the chunk `chunk`.
+#[inline(always)]
+const fn chunk_start(chunk: usize) -> u32 {
+    if chunk == 0 {
+        0
+    } else {
+        1 << (CHUNK_BITS as usize + chunk - 1)
+    }
+}
+
+/// The chunk of a place of a [`Buffer`], and where the place is in that chunk.
+#[inline(always)]
+const fn chunk_of(place: u32) -> (usize, usize) {
+    let chunk = 32 - (place >> CHUNK_BITS).leading_zeros();
+    let at = place & ((1 << (CHUNK_BITS + chunk.saturating_sub(1))) - 1);
+    (chunk as usize, at as usize)
+}
+
+/// Text in chunks, each at least the size of the one before it.
+///
+/// A chunk never moves, so that growth copies nothing and never holds two
+/// copies. A piece of text that does not fit in what is left of a chunk starts
+/// the next chunk that it fits in: so a piece never straddles two chunks, and
+/// is one slice. A place of 32 bits tells both the chunk and the place in it,
+/// and places grow in the order the pieces came. The last byte of a chunk
+/// stays free: so the place after the last piece is still in its chunk, an
+/// empty piece has a place like any other, and no place is [`NO_DATA`].
+#[derive(Clone)]
+struct Buffer {
+    /// One at least, and the last one takes what comes. A chunk that was
+    /// left out is empty and takes no memory.
+    chunks: Vec<String>,
+}
+
+impl Buffer {
+    fn new() -> Self {
+        Buffer {
+            chunks: vec![String::new()],
+        }
+    }
+
+    /// The place that a piece gets if it fits in the last chunk.
+    #[inline(always)]
+    fn next_place(&self) -> u32 {
+        let last = self.chunks.len() - 1;
+        chunk_start(last) + self.chunks[last].len() as u32
+    }
+
+    /// Whether `len` more bytes fit in the last chunk.
+    #[inline(always)]
+    fn fits(&self, len: usize) -> bool {
+        let last = self.chunks.len() - 1;
+        self.chunks[last].len() + len < chunk_size(last)
+    }
+
+    /// Start the first chunk after the last one that holds `len` bytes;
+    /// `None` if there is none, with all 2^32 places taken.
+    #[cold]
+    #[inline(never)]
+    fn next_chunk(&mut self, len: usize) -> Option<()> {
+        let mut next = self.chunks.len();
+        while next < MAX_CHUNKS && chunk_size(next) <= len {
+            next += 1;
+        }
+        if next == MAX_CHUNKS {
+            return None;
+        }
+        self.chunks.resize(next, String::new());
+        self.chunks.push(String::with_capacity(chunk_size(next)));
+        Some(())
+    }
+
+    /// Add `piece`, and give its place; `None` if it does not fit in the
+    /// places of a buffer.
+    #[inline]
+    fn push(&mut self, piece: &str) -> Option<u32> {
+        if !self.fits(piece.len()) {
+            self.next_chunk(piece.len())?;
+        }
+        let place = self.next_place();
+        let last = self.chunks.len() - 1;
+        self.chunks[last].push_str(piece);
+        Some(place)
+    }
+
+    /// Add `more` to the piece of `len` bytes at `place`, which came last,
+    /// and give its place: that place, or a new one if the piece no longer
+    /// fits in its chunk. `None` if it does not fit in the places of a buffer.
+    fn extend(&mut self, place: u32, len: u32, more: &str) -> Option<u32> {
+        if self.fits(more.len()) {
+            let last = self.chunks.len() - 1;
+            self.chunks[last].push_str(more);
+            return Some(place);
+        }
+        let len = len as usize;
+        self.next_chunk(len + more.len())?;
+        let new_place = self.next_place();
+        let (chunk, at) = chunk_of(place);
+        let at_last = self.chunks.len() - 1;
+        let (before, last) = self.chunks.split_at_mut(at_last);
+        last[0].push_str(&before[chunk][at..at + len]);
+        last[0].push_str(more);
+        before[chunk].truncate(at);
+        Some(new_place)
+    }
+
+    /// Give back the room that nothing uses.
+    fn shrink(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.shrink_to_fit();
+        }
+        self.chunks.shrink_to_fit();
+    }
+
+    /// The `len` bytes at `place`, all in one chunk.
+    #[inline(always)]
+    fn get(&self, place: u32, len: u32) -> &str {
+        let (chunk, at) = chunk_of(place);
+        &self.chunks[chunk][at..at + len as usize]
+    }
+
+    /// The bytes that memory holds for this buffer.
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        self.chunks.iter().map(String::capacity).sum::<usize>()
+            + self.chunks.capacity() * std::mem::size_of::<String>()
+    }
+}
+
 /// The storage of a compact tree.
 #[derive(Clone)]
 pub(crate) struct CompactTree {
@@ -146,10 +301,12 @@ pub(crate) struct CompactTree {
     /// The number of nodes.
     len: u32,
     /// The text of the text nodes in document order.
-    texts: String,
+    texts: Buffer,
     /// The attribute values, comments and processing instruction data, each
     /// with its length before it.
-    values: String,
+    values: Buffer,
+    /// The place of the element with each `xml:id` value, if there are any.
+    ids: Option<Box<HashMap<Box<str>, u32>>>,
 }
 
 impl fmt::Debug for CompactTree {
@@ -159,32 +316,8 @@ impl fmt::Debug for CompactTree {
 }
 
 impl CompactTree {
-    /// The tree with the record of each node in `nodes`, in document order,
-    /// and the buffers `texts` and `values`. There are at most [`MAX_NODES`]
-    /// nodes.
-    pub(crate) fn with_buffers(nodes: Vec<Record>, texts: String, values: String) -> Self {
-        let len = u32::try_from(nodes.len()).expect("too many nodes");
-        assert!(len <= MAX_NODES, "too many nodes");
-        let mut boxes = Vec::with_capacity(nodes.len().div_ceil(BOX_LEN));
-        if nodes.len() <= BOX_LEN {
-            if !nodes.is_empty() {
-                boxes.push(nodes.into_boxed_slice());
-            }
-        } else {
-            for part in nodes.chunks(BOX_LEN) {
-                boxes.push(Box::from(part));
-            }
-        }
-        CompactTree {
-            boxes,
-            len,
-            texts,
-            values,
-        }
-    }
-
     /// The number of nodes.
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn len(&self) -> u32 {
         self.len
     }
@@ -210,6 +343,31 @@ const MAX_SLOTS: usize = 1 << SLOT_BITS;
 /// The number of trees a slot holds before it retires.
 const MAX_COUNT: u32 = COUNT_MASK;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests lower these two numbers, so that small documents reach them.
+    pub(crate) static TEST_MOST_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_SLOTS) };
+    pub(crate) static TEST_MOST_NODES: std::cell::Cell<u32> = const { std::cell::Cell::new(MAX_NODES) };
+}
+
+/// The most slots of a registry.
+#[inline(always)]
+fn most_slots() -> usize {
+    #[cfg(test)]
+    return TEST_MOST_SLOTS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    MAX_SLOTS
+}
+
+/// The most nodes of a compact tree.
+#[inline(always)]
+fn most_nodes() -> u32 {
+    #[cfg(test)]
+    return TEST_MOST_NODES.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    MAX_NODES
+}
+
 /// A slot of a [`Registry`].
 #[derive(Clone, Debug)]
 struct Entry {
@@ -228,6 +386,8 @@ pub(crate) struct Registry {
     entries: Vec<Entry>,
     /// The first free slot plus one that can take a tree, 0 for none.
     first_free: u32,
+    /// The documents that were asked for as compact trees and parsed mutable.
+    fallbacks: u64,
 }
 
 impl Registry {
@@ -245,7 +405,7 @@ impl Registry {
             self.first_free = entry.next_free;
             return Some((first_free << COUNT_BITS) | count);
         }
-        if self.entries.len() == MAX_SLOTS {
+        if !self.has_room() {
             return None;
         }
         let slot = self.entries.len() as u32;
@@ -296,6 +456,22 @@ impl Registry {
         }
     }
 
+    /// Whether [`Registry::add`] can take a tree.
+    #[inline]
+    pub(crate) fn has_room(&self) -> bool {
+        self.first_free != 0 || self.entries.len() < most_slots()
+    }
+
+    /// A document that was asked for as a compact tree was parsed mutable.
+    pub(crate) fn count_fallback(&mut self) {
+        self.fallbacks += 1;
+    }
+
+    /// The documents that were asked for as compact trees and parsed mutable.
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks
+    }
+
     /// The number of slots, retired ones included.
     pub(crate) fn slots(&self) -> usize {
         self.entries.len()
@@ -320,23 +496,58 @@ const fn has_children(kind: u32) -> bool {
     kind == KIND_DOCUMENT || kind == KIND_ELEMENT
 }
 
-/// The value read from a place of a buffer: a length of 6 bits to a byte, in
-/// which bit 6 says that more follow, and then the text. So the buffer stays
-/// a `String`, and a slice of it needs no check beyond its own.
-fn push_value(buffer: &mut String, value: &str) -> u32 {
-    let place = u32::try_from(buffer.len()).expect("the value buffer has room for 4 GiB");
-    let mut length = value.len();
-    loop {
-        let low = (length & 0x3f) as u8;
-        length >>= 6;
-        if length == 0 {
-            buffer.push(char::from(low));
-            break;
+impl Buffer {
+    /// Add `value` with its length before it, and give its place: a length
+    /// of 6 bits to a byte, in which bit 6 says that more follow, and then the
+    /// text. So the chunk stays a `String`, and a slice of it needs no check
+    /// beyond its own. `None` if it does not fit in the places of a buffer.
+    #[inline]
+    fn push_value(&mut self, value: &str) -> Option<u32> {
+        let mut prefix = 1;
+        let mut more = value.len() >> 6;
+        while more != 0 {
+            prefix += 1;
+            more >>= 6;
         }
-        buffer.push(char::from(low | 0x40));
+        if !self.fits(prefix + value.len()) {
+            self.next_chunk(prefix + value.len())?;
+        }
+        let place = self.next_place();
+        let last = self.chunks.len() - 1;
+        let chunk = &mut self.chunks[last];
+        let mut length = value.len();
+        loop {
+            let low = (length & 0x3f) as u8;
+            length >>= 6;
+            if length == 0 {
+                chunk.push(char::from(low));
+                break;
+            }
+            chunk.push(char::from(low | 0x40));
+        }
+        chunk.push_str(value);
+        Some(place)
     }
-    buffer.push_str(value);
-    place
+
+    /// The value at `place` that [`Buffer::push_value`] gave.
+    #[inline(always)]
+    fn value(&self, place: u32) -> &str {
+        let (chunk, mut at) = chunk_of(place);
+        let chunk = &self.chunks[chunk];
+        let bytes = chunk.as_bytes();
+        let mut length = 0usize;
+        let mut shift = 0;
+        loop {
+            let byte = bytes[at];
+            at += 1;
+            length |= usize::from(byte & 0x3f) << shift;
+            if byte & 0x40 == 0 {
+                break;
+            }
+            shift += 6;
+        }
+        &chunk[at..at + length]
+    }
 }
 
 impl CompactTree {
@@ -529,27 +740,19 @@ impl CompactTree {
     /// The text of a text node with `record`.
     #[inline(always)]
     fn text(&self, record: &Record) -> &str {
-        let start = record.a as usize;
-        &self.texts[start..start + record.b as usize]
+        self.texts.get(record.a, record.b)
     }
 
     /// The value at `place` in the value buffer.
     #[inline(always)]
     fn value(&self, place: u32) -> &str {
-        let bytes = self.values.as_bytes();
-        let mut at = place as usize;
-        let mut length = 0usize;
-        let mut shift = 0;
-        loop {
-            let byte = bytes[at];
-            at += 1;
-            length |= usize::from(byte & 0x3f) << shift;
-            if byte & 0x40 == 0 {
-                break;
-            }
-            shift += 6;
-        }
-        &self.values[at..at + length]
+        self.values.value(place)
+    }
+
+    /// The place of the element with the `xml:id` value `id`.
+    #[inline]
+    pub(crate) fn xml_id(&self, id: &str) -> Option<u32> {
+        self.ids.as_ref()?.get(id).copied()
     }
 }
 
@@ -581,7 +784,7 @@ thread_local! {
 /// The panic of a read of a node whose tree was removed.
 #[cold]
 #[inline(never)]
-fn removed_tree() -> ! {
+pub(crate) fn removed_tree() -> ! {
     panic!("a node of a removed compact tree")
 }
 
@@ -591,6 +794,13 @@ fn removed_tree() -> ! {
 #[inline(never)]
 pub(crate) fn no_stored_value() -> ! {
     panic!("a node of a compact tree has no stored value")
+}
+
+/// The panic of a change that has no `Result` to give the read-only error in.
+#[cold]
+#[inline(never)]
+pub(crate) fn read_only() -> ! {
+    panic!("a node of a compact tree cannot be changed")
 }
 
 /// A read of the stored value of a node of the tree with `key`.
@@ -880,6 +1090,21 @@ pub(crate) fn reverse_traverse_step_arm<const NORMAL: bool, const END: bool>(
     })
 }
 
+/// The element with the `xml:id` value `id` of the tree of the node
+/// `document`, if that is the document node of the tree: the tree keeps its
+/// own map, which goes with it.
+#[cold]
+#[inline(never)]
+pub(crate) fn xml_id_arm(registry: &Registry, document: NodeId, id: &str) -> Option<NodeId> {
+    arm_called!();
+    let key = document.generation();
+    let tree = registry.tree(key);
+    if document.index1() != FIRST_INDEX1 {
+        return None;
+    }
+    tree.xml_id(id).map(|place| handle(place, key))
+}
+
 /// The tree of a node, for [`Xot::parsed_tree`](crate::Xot::parsed_tree).
 #[cold]
 #[inline(never)]
@@ -1023,11 +1248,11 @@ pub(crate) fn node_or_none(index1: u32, key: u32) -> Option<NodeId> {
 }
 
 // ---------------------------------------------------------------------------
-// A copy of a parsed document as a compact tree, for the tests of this crate
-// and for measurements of the reads, until a parse can make such a tree.
+// Reads by value for the tests of this crate and for measurements, until the
+// public reads serve a node of a compact tree.
 
 /// A read of a node by value, through the arms where it has no slot.
-#[cfg(any(test, feature = "compact-copy"))]
+#[cfg(any(test, feature = "compact-reads"))]
 #[cold]
 #[inline(never)]
 fn view_arm<'a>(registry: &'a Registry, key: u32, index1: u32) -> NodeView<'a> {
@@ -1052,7 +1277,7 @@ fn view_arm<'a>(registry: &'a Registry, key: u32, index1: u32) -> NodeView<'a> {
 }
 
 /// The text of a text node, through the arms where it has no slot.
-#[cfg(any(test, feature = "compact-copy"))]
+#[cfg(any(test, feature = "compact-reads"))]
 #[cold]
 #[inline(never)]
 fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
@@ -1062,79 +1287,10 @@ fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
     (record.kind() == KIND_TEXT).then(|| tree.text(record))
 }
 
-#[cfg(any(test, feature = "compact-copy"))]
+#[cfg(any(test, feature = "compact-reads"))]
 impl Xot {
-    /// A compact copy of the document `root`, whose nodes have the places
-    /// that the nodes of `root` have in document order. Only for the tests of
-    /// this crate and for measurements; it goes away with the feature
-    /// `compact-copy` once a parse can make a compact tree.
-    pub fn compact_copy(&mut self, root: Node) -> Node {
-        let nodes: Vec<Node> = self.all_descendants(root).collect();
-        let places: HashMap<Node, u32> = nodes
-            .iter()
-            .enumerate()
-            .map(|(place, &node)| (node, place as u32))
-            .collect();
-        let mut list = Vec::with_capacity(nodes.len());
-        let (mut texts, mut values) = (String::new(), String::new());
-        for (place, &node) in nodes.iter().enumerate() {
-            let parent = if place == 0 {
-                NO_PARENT
-            } else {
-                places[&self.parent(node).unwrap()]
-            };
-            let (kind, a, b) = match self.view(node) {
-                NodeView::Document => (KIND_DOCUMENT, 0, 0),
-                NodeView::Element(name) => (
-                    KIND_ELEMENT,
-                    name.0,
-                    self.abnormal_children(node).count() as u32,
-                ),
-                NodeView::Text(text) => {
-                    let start = texts.len() as u32;
-                    texts.push_str(text);
-                    (KIND_TEXT, start, text.len() as u32)
-                }
-                NodeView::Comment(text) => (KIND_COMMENT, push_value(&mut values, text), 0),
-                NodeView::ProcessingInstruction(target, data) => (
-                    KIND_PROCESSING_INSTRUCTION,
-                    target.0,
-                    match data {
-                        Some(data) => push_value(&mut values, data),
-                        None => NO_DATA,
-                    },
-                ),
-                NodeView::Attribute(name, value) => {
-                    (KIND_ATTRIBUTE, name.0, push_value(&mut values, value))
-                }
-                NodeView::Namespace(prefix, namespace) => (
-                    KIND_NAMESPACE,
-                    PrefixId::from_id(prefix) as u32,
-                    NamespaceId::from_id(namespace) as u32,
-                ),
-            };
-            list.push(Record::new(parent, kind, place as u32, a, b));
-        }
-        // the end of each subtree, from the last node up
-        for place in (1..list.len()).rev() {
-            let record: Record = list[place];
-            let parent: &mut Record = &mut list[record.parent as usize];
-            if record.end() > parent.end() {
-                *parent = Record::new(
-                    parent.parent,
-                    parent.kind(),
-                    record.end(),
-                    parent.a,
-                    parent.b,
-                );
-            }
-        }
-        let tree = CompactTree::with_buffers(list, texts, values);
-        Node::new(self.arena.add_compact(tree))
-    }
-
     /// What [`Xot::view`] gives for a node with a slot, and the same for a
-    /// node of a compact tree, through the arms. See [`Xot::compact_copy`].
+    /// node of a compact tree, through the arms.
     #[inline]
     pub fn view_any(&self, node: Node) -> NodeView<'_> {
         let node_id = node.get();
@@ -1145,7 +1301,7 @@ impl Xot {
     }
 
     /// What [`Xot::text_str`] gives for a node with a slot, and the same for
-    /// a node of a compact tree, through the arms. See [`Xot::compact_copy`].
+    /// a node of a compact tree, through the arms.
     #[inline]
     pub fn text_str_any(&self, node: Node) -> Option<&str> {
         let node_id = node.get();
@@ -1164,6 +1320,8 @@ impl Xot {
 }
 
 #[cfg(test)]
+mod parse_tests;
+#[cfg(test)]
 mod read_tests;
 
 #[cfg(test)]
@@ -1174,7 +1332,17 @@ mod tests {
     fn tree(len: u32) -> CompactTree {
         let mut nodes = vec![Record::new(NO_PARENT, KIND_DOCUMENT, len - 1, 0, 0)];
         nodes.extend((1..len).map(|place| Record::new(0, KIND_TEXT, place, place, 1)));
-        CompactTree::with_buffers(nodes, String::new(), String::new())
+        let mut boxes = Vec::new();
+        for part in nodes.chunks(BOX_LEN) {
+            boxes.push(Box::from(part));
+        }
+        CompactTree {
+            boxes,
+            len,
+            texts: Buffer::new(),
+            values: Buffer::new(),
+            ids: None,
+        }
     }
 
     #[test]
@@ -1316,6 +1484,7 @@ mod tests {
         let mut registry = Registry {
             entries: vec![empty; MAX_SLOTS - 1],
             first_free: 0,
+            fallbacks: 0,
         };
         let key = registry.add(tree(1)).unwrap();
         assert_eq!(key >> COUNT_BITS, MAX_SLOTS as u32 - 1);
@@ -1344,6 +1513,7 @@ mod tests {
                 MAX_SLOTS - 1
             ],
             first_free: 0,
+            fallbacks: 0,
         };
         registry.entries.push(Entry {
             tree: Some(Box::new(tree(1))),
