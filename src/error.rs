@@ -209,7 +209,10 @@ impl ParseError {
 }
 
 /// Xot errors
+///
+/// New variants can come in any release, so a `match` needs a `_` arm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Error {
     // access errors
     /// The node is not a Document node.
@@ -309,6 +312,9 @@ pub enum Error {
     /// We take the string version of the IO error so as to keep errors comparable,
     /// which is more important than the exact error object in this case (serialization)
     Io(String),
+
+    /// A change of a node in a read-only tree.
+    ReadOnly(Node),
 }
 
 impl From<indextree::NodeError> for Error {
@@ -371,6 +377,7 @@ impl std::fmt::Display for Error {
             Error::NoElementAtTopLevel => write!(f, "No element under document root. Not allowed in a well-formed document, but allowed in a fragment"),
             Error::MultipleElementsAtTopLevel => write!(f, "Multiple elements under document root. Not allowed in a well-formed document, but allowed in a fragment"),
             Error::Io(s) => write!(f, "IO error: {}", s),
+            Error::ReadOnly(_) => write!(f, "The node is in a read-only tree"),
         }
     }
 }

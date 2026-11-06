@@ -599,6 +599,79 @@ fn traits() {
 }
 
 #[test]
+fn compact_positions_begin_at_2_to_the_31() {
+    // the positions below 2^31 hold slots, up to the last one, whose position
+    // plus one is 2^31
+    assert!(!is_compact_index1(1));
+    assert!(!is_compact_index1((1 << 31) - 1));
+    assert!(!is_compact_index1(1 << 31));
+    // the first position of a compact node, and the last
+    assert!(is_compact_index1((1 << 31) + 1));
+    assert!(is_compact_index1(u32::MAX));
+    let id = |index1: u32| NodeId {
+        index1: NonZeroU32::new(index1).unwrap(),
+        generation: 0,
+    };
+    assert!(!id(1 << 31).is_compact());
+    assert!(id((1 << 31) + 1).is_compact());
+}
+
+#[test]
+fn an_arena_holds_at_most_2_to_the_31_slots() {
+    // an arena that looks full; its chunks take no room, as they hold nothing
+    let mut arena = Arena::<u32>::new();
+    arena.chunks = (0..MAX_CHUNKS).map(|_| Vec::new()).collect();
+    arena.len = (1u32 << 31) - 1;
+    // the last slot: its handle is not compact
+    let last = arena.new_node(1);
+    assert_eq!(last.index1(), 1 << 31);
+    assert!(!last.is_compact());
+    assert_eq!(arena.len, 1 << 31);
+    // the next one would need one more chunk
+    let more = std::panic::catch_unwind(AssertUnwindSafe(|| arena.new_node(2)));
+    let message = more.unwrap_err();
+    assert_eq!(
+        message.downcast_ref::<&str>().copied(),
+        Some("Too many nodes in the arena")
+    );
+}
+
+#[test]
+fn the_read_only_error_has_a_message() {
+    let mut xot = crate::Xot::new();
+    let root = xot.parse("<a/>").unwrap();
+    assert_eq!(
+        crate::Error::ReadOnly(root).to_string(),
+        "The node is in a read-only tree"
+    );
+}
+
+#[test]
+fn the_test_and_the_chunk_of_a_position_agree() {
+    // a handle is compact exactly when its chunk is beyond every chunk that
+    // an arena can have
+    for index1 in [
+        1,
+        CHUNK_LEN as u32,
+        CHUNK_LEN as u32 + 1,
+        (1 << 31) - CHUNK_LEN as u32,
+        (1 << 31) - 1,
+        1 << 31,
+        (1 << 31) + 1,
+        (1 << 31) + CHUNK_LEN as u32 + 1,
+        u32::MAX - 1,
+        u32::MAX,
+    ] {
+        let (chunk, _) = place(index1);
+        assert_eq!(
+            is_compact_index1(index1),
+            chunk as usize >= MAX_CHUNKS,
+            "{index1}"
+        );
+    }
+}
+
+#[test]
 fn a_handle_in_a_hash_set() {
     let id = |index1: u32, generation: u32| NodeId {
         index1: NonZeroU32::new(index1).unwrap(),

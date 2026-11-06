@@ -40,6 +40,11 @@
 //! the slots of a later chunk never move, and growth holds an old and a new
 //! copy of at most the first chunk (4 MiB) at once.
 //!
+//! The arena holds at most 2^31 slots, at the positions below 2^31: the
+//! positions from 2^31 on are for the nodes of compact trees (see
+//! [`crate::compact`]), which have no slot, and [`is_compact_index1`] tells
+//! them apart.
+//!
 //! A removed node leaves its slot on a free list, which a later
 //! [`Arena::new_node`] takes from, the slot freed first before the others.
 //! The generation of a slot goes up by one each time a node takes it again; a
@@ -142,6 +147,7 @@
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroUsize};
 
+use crate::compact::Registry;
 use crate::parsedtree::ParsedTree;
 
 /// The number of slots in a chunk is 2^`CHUNK_BITS`.
@@ -150,6 +156,21 @@ const CHUNK_BITS: u32 = 16;
 const CHUNK_LEN: usize = 1 << CHUNK_BITS;
 /// The position of a slot in its chunk is its position `& CHUNK_MASK`.
 const CHUNK_MASK: u32 = (1 << CHUNK_BITS) - 1;
+/// The most chunks of an arena: the slots are at the positions below 2^31.
+const MAX_CHUNKS: usize = 1 << (31 - CHUNK_BITS);
+/// The first position of a node of a compact tree.
+#[cfg_attr(not(test), allow(dead_code))]
+const COMPACT_POSITION: u32 = 1 << 31;
+
+/// Whether a handle with the position plus one `index1`, which is not 0,
+/// belongs to a node of a compact tree: the position is at least 2^31. The
+/// chunk of such a position is at least [`MAX_CHUNKS`], beyond every chunk,
+/// so this holds exactly when the read of a slot finds no chunk.
+#[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const fn is_compact_index1(index1: u32) -> bool {
+    index1.wrapping_sub(1) >= COMPACT_POSITION
+}
 
 /// The chunk of the slot with the position plus one `index1`, and the place
 /// of the slot in the chunk; `index1` is not 0.
@@ -193,6 +214,13 @@ impl NodeId {
     #[inline(always)]
     pub(crate) fn generation(self) -> u32 {
         self.generation
+    }
+
+    /// Whether this is the handle of a node of a compact tree.
+    #[inline(always)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_compact(self) -> bool {
+        is_compact_index1(self.index1.get())
     }
 
     /// The handle of the first node in the slot at `index1`.
@@ -414,6 +442,8 @@ pub(crate) struct Arena<T> {
     kept_hi: u32,
     /// The kept trees, and the trees no longer kept.
     kept: KeptTrees,
+    /// The compact trees.
+    compact: Registry,
 }
 
 /// The trees that a parse put in consecutive new slots and whose structure
@@ -451,6 +481,7 @@ impl<T: Clone> Clone for Arena<T> {
             kept_lo: self.kept_lo,
             kept_hi: self.kept_hi,
             kept: self.kept.clone(),
+            compact: self.compact.clone(),
         }
     }
 }
@@ -466,6 +497,7 @@ impl<T> Arena<T> {
             kept_lo: 0,
             kept_hi: 0,
             kept: KeptTrees::default(),
+            compact: Registry::default(),
         }
     }
 
@@ -503,8 +535,7 @@ impl<T> Arena<T> {
     /// The position plus one of the slot that the next new node takes, if
     /// the nodes made from now on take new slots one after another and right
     /// after the kept trees: no slot is free, and no node was made after
-    /// the last kept tree, if there is one. `None` otherwise, and when the
-    /// arena has `u32::MAX` slots.
+    /// the last kept tree, if there is one. `None` otherwise.
     pub(crate) fn fresh_start(&self) -> Option<NonZeroU32> {
         if self.first_free != 0 {
             return None;
@@ -728,8 +759,8 @@ impl<T> Arena<T> {
     /// in a new slot. The slot freed first is taken first, as
     /// `FreeSlot::kept` requires.
     ///
-    /// Panics with `Too many nodes in the arena` if the arena has `u32::MAX`
-    /// slots already and none is free.
+    /// Panics with `Too many nodes in the arena` if the arena has 2^31 slots
+    /// already and none is free.
     pub(crate) fn new_node(&mut self, data: T) -> NodeId {
         if let Some(index1) = NonZeroU32::new(self.first_free) {
             // the first slot of the free list, which this takes off it
@@ -754,6 +785,7 @@ impl<T> Arena<T> {
                 NonZeroU32::new(self.len.wrapping_add(1)).expect("Too many nodes in the arena");
             let chunk = place(index1.get()).0 as usize;
             if chunk == self.chunks.len() {
+                assert!(chunk < MAX_CHUNKS, "Too many nodes in the arena");
                 // the first chunk grows like a Vec; every later one is made
                 // with room for all its slots, so that it never moves
                 self.chunks.push(if chunk == 0 {

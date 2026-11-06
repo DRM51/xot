@@ -63,6 +63,9 @@
 
 mod access;
 mod arena;
+// Nothing makes a compact tree yet outside the tests of this crate.
+#[cfg_attr(not(test), allow(dead_code))]
+mod compact;
 mod creation;
 mod dtd;
 mod encoding;

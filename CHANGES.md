@@ -4,6 +4,13 @@
 
 ### Breaking changes
 
+- `Error` is now `#[non_exhaustive]`, and has a new variant,
+  `Error::ReadOnly(Node)`: a change of a node in a read-only tree. A `match`
+  on `Error` outside this crate needs a `_` arm.
+- A `Xot` now holds at most 2^31 slots for its nodes, which was 2^32 - 1. The
+  positions from 2^31 on are for the nodes of read-only trees. The functions
+  that make nodes panic with `Too many nodes in the arena` beyond that, as
+  they did before at 2^32 - 1.
 - The value of a node is now read by value: the reads that returned a
   reference to the stored value are removed or return values, so that the
   way a document stores its nodes does not show in the API. Code that
