@@ -241,8 +241,7 @@ fn writer(side: &Side<'_>, node: Node) -> String {
     text
 }
 
-pub(super) fn reads(probes: &Probes) -> Vec<Entry> {
-    let _ = probes;
+pub(super) fn reads() -> Vec<Entry> {
     vec![
         // access.rs
         entry!(heavy "document_element", |s, n, _o| shown(s.xot.document_element(n), |d| s.place(d))),

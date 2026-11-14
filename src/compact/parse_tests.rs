@@ -1,8 +1,8 @@
 //! A parse into a compact tree: what it stores, what it leaves behind, and
 //! what it does not let happen to the tree.
-use std::cell::Cell;
-
-use super::{chunk_of, chunk_size, chunk_start, Buffer, TEST_MOST_NODES, TEST_MOST_SLOTS};
+use super::{
+    chunk_of, chunk_size, chunk_start, with_most, Buffer, TEST_MOST_NODES, TEST_MOST_SLOTS,
+};
 use crate::{Error, Node, ParseError, ParseOptions, Xot};
 
 /// The message of the panic of `call`.
@@ -15,18 +15,6 @@ fn panic_message(call: impl FnOnce()) -> String {
 }
 
 const READ_ONLY: &str = "a node of a compact tree cannot be changed";
-
-/// `value` set in the cell for the time of `call`.
-fn with_most<T: Copy, R>(
-    most: &'static std::thread::LocalKey<Cell<T>>,
-    value: T,
-    call: impl FnOnce() -> R,
-) -> R {
-    let before = most.with(|most| most.replace(value));
-    let result = call();
-    most.with(|most| most.set(before));
-    result
-}
 
 #[test]
 fn a_place_tells_its_chunk() {

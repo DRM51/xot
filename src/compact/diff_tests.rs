@@ -24,7 +24,7 @@ use std::sync::Once;
 use proptest::prelude::*;
 use proptest::test_runner::{TestCaseError, TestRunner};
 
-use super::{TEST_MOST_NODES, TEST_MOST_SLOTS};
+use super::{with_most, TEST_MOST_NODES, TEST_MOST_SLOTS};
 use crate::{Node, ParseError, ParseOptions, ParsedTree, Xot};
 
 mod generate;
@@ -251,7 +251,7 @@ fn check_reads(forms: &Forms, label: &str) {
     let count = m.tree.node_count();
     assert_eq!(count, c.tree.node_count(), "node count {label}");
     assert_ne!(m.tree, c.tree);
-    let entries = table::reads(&forms.probes);
+    let entries = table::reads();
     let light = sample(count, LIGHT_NODES);
     let heavy = sample(count, allowance(count, HEAVY_NODES));
     let none = Vec::new();
@@ -979,26 +979,6 @@ fn files_read_alike() {
     assert!(parsed > 0, "every file is larger than {LARGEST_FILE} bytes");
 }
 
-/// A document at the limits: the document with `count` nodes parses compact
-/// with room for `count` nodes and mutable with room for fewer, and counts
-/// the fallback.
-fn with_most<T: Copy, R>(
-    most: &'static std::thread::LocalKey<Cell<T>>,
-    value: T,
-    call: impl FnOnce() -> R,
-) -> R {
-    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<Cell<T>>, T);
-    impl<T: Copy + 'static> Drop for Restore<T> {
-        fn drop(&mut self) {
-            let before = self.1;
-            self.0.with(|most| most.set(before));
-        }
-    }
-    let before = most.with(|most| most.replace(value));
-    let _restore = Restore(most, before);
-    call()
-}
-
 /// A document with more nodes than a compact tree may have parses mutable,
 /// and the fallback is counted; one with as many stays compact.
 #[test]
@@ -1248,14 +1228,8 @@ fn every_public_function_that_takes_a_node_is_called() {
     for file in ["diff_tests.rs", "parse_tests.rs", "tests.rs", "table.rs"] {
         assert!(!has(file), "{file}");
     }
-    let probes = Probes {
-        names: Vec::new(),
-        prefixes: Vec::new(),
-        namespaces: Vec::new(),
-        ids: Vec::new(),
-    };
     let mut called: HashSet<&str> = HashSet::new();
-    let reads = table::reads(&probes);
+    let reads = table::reads();
     called.extend(reads.iter().map(|entry| entry.name));
     let changes = mutations::changes();
     called.extend(changes.iter().map(|(name, _)| *name));

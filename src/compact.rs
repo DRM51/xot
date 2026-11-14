@@ -390,6 +390,26 @@ thread_local! {
     pub(crate) static TEST_MOST_NODES: std::cell::Cell<u32> = const { std::cell::Cell::new(MAX_NODES) };
 }
 
+/// `value` set in `most` for the time of `call`; the value before is set back
+/// after it, also when `call` panics.
+#[cfg(test)]
+pub(crate) fn with_most<T: Copy + 'static, R>(
+    most: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    call: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+    impl<T: Copy + 'static> Drop for Restore<T> {
+        fn drop(&mut self) {
+            let before = self.1;
+            self.0.with(|most| most.set(before));
+        }
+    }
+    let before = most.with(|most| most.replace(value));
+    let _restore = Restore(most, before);
+    call()
+}
+
 /// The most slots of a registry.
 #[inline(always)]
 fn most_slots() -> usize {
@@ -1555,6 +1575,20 @@ mod read_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lowered_most_is_set_back_after_a_panic() {
+        let result = std::panic::catch_unwind(|| {
+            with_most(&TEST_MOST_NODES, 3, || {
+                assert_eq!(most_nodes(), 3);
+                panic!("in the call");
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(most_nodes(), MAX_NODES);
+        assert_eq!(with_most(&TEST_MOST_SLOTS, 2, most_slots), 2);
+        assert_eq!(most_slots(), MAX_SLOTS);
+    }
 
     /// A tree of `len` nodes: a document node with text children.
     fn tree(len: u32) -> CompactTree {
