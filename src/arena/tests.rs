@@ -578,6 +578,10 @@ fn sizes_on_64_bit_targets() {
     assert_eq!(size_of::<Value>(), 40);
     assert_eq!(size_of::<SlotData<Value>>(), 40);
     assert_eq!(size_of::<Slot<Value>>(), 64);
+    // an entry of the chunk table is 32 bytes, with no alignment beyond that
+    // of a word
+    assert_eq!(size_of::<Chunk<Value>>(), 32);
+    assert_eq!(std::mem::align_of::<Chunk<Value>>(), 8);
 }
 
 #[test]
@@ -620,9 +624,7 @@ fn compact_positions_begin_at_2_to_the_31() {
 fn an_arena_holds_at_most_2_to_the_31_slots() {
     // an arena that looks full; its chunks take no room, as they hold nothing
     let mut arena = Arena::<u32>::new();
-    arena.chunks = (0..MAX_CHUNKS)
-        .map(|_| Chunk { slots: Vec::new() })
-        .collect();
+    arena.chunks = (0..MAX_CHUNKS).map(|_| Chunk::new(Vec::new())).collect();
     arena.len = (1u32 << 31) - 1;
     // the last slot: its handle is not compact
     let last = arena.new_node(1);

@@ -323,12 +323,25 @@ fn freed_item() -> ! {
     unreachable!("Try to access a freed node")
 }
 
-/// The chunk table holds this for each chunk: 32 bytes, so that indexing the
-/// table is one shift, for the slots of the chunk.
+/// The chunk table holds this for each chunk: a word more than its slots, 32
+/// bytes on a 64-bit target, so that indexing the table is one shift.
+///
+/// The size comes from a word of padding, not from an alignment of 32: a type
+/// aligned to 32 makes each function that keeps one on its stack, such as
+/// [`Arena::new_node`], align its stack frame on every call.
 #[derive(Debug)]
-#[repr(align(32))]
 struct Chunk<T> {
     slots: Vec<Slot<T>>,
+    _padding: usize,
+}
+
+const _: () = assert!(std::mem::size_of::<Chunk<u8>>() == 4 * std::mem::size_of::<usize>());
+
+impl<T> Chunk<T> {
+    #[inline(always)]
+    fn new(slots: Vec<Slot<T>>) -> Self {
+        Chunk { slots, _padding: 0 }
+    }
 }
 
 /// A slot: a node, or a free slot that a later node can take.
@@ -550,7 +563,7 @@ impl<T: Clone> Clone for Arena<T> {
             .map(|chunk| {
                 let mut slots = Vec::with_capacity(chunk.slots.capacity());
                 slots.extend_from_slice(&chunk.slots);
-                Chunk { slots }
+                Chunk::new(slots)
             })
             .collect();
         Arena {
@@ -909,13 +922,11 @@ impl<T> Arena<T> {
                 assert!(chunk < MAX_CHUNKS, "Too many nodes in the arena");
                 // the first chunk grows like a Vec; every later one is made
                 // with room for all its slots, so that it never moves
-                self.chunks.push(Chunk {
-                    slots: if chunk == 0 {
-                        Vec::new()
-                    } else {
-                        Vec::with_capacity(CHUNK_LEN)
-                    },
-                });
+                self.chunks.push(Chunk::new(if chunk == 0 {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(CHUNK_LEN)
+                }));
             }
             self.chunks[chunk].slots.push(Slot {
                 data: SlotData::Live(data),
