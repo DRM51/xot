@@ -908,6 +908,7 @@ fn tiny_documents_read_alike() {
 }
 
 /// The files of the directories in `COMPACT_DIFF_FILES`, and `tests/fixtures`.
+/// A path among them that cannot be read fails the test.
 fn files() -> Vec<std::path::PathBuf> {
     let mut directories = vec![std::path::PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -919,15 +920,17 @@ fn files() -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut to_visit = directories;
     while let Some(path) = to_visit.pop() {
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            continue;
-        };
+        let metadata =
+            std::fs::metadata(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         if metadata.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&path) {
-                let mut entries: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-                entries.sort();
-                to_visit.extend(entries);
-            }
+            let entries = std::fs::read_dir(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let mut entries: Vec<_> = entries
+                .map(|entry| entry.unwrap_or_else(|error| panic!("{}: {error}", path.display())))
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            to_visit.extend(entries);
         } else if path.extension().is_some_and(|extension| extension == "xml") {
             files.push(path);
         }
@@ -941,15 +944,18 @@ fn files_read_alike() {
     let files = files();
     assert!(!files.is_empty());
     let mut parsed = 0;
+    let mut too_large = 0;
     for path in &files {
         // the larger files take minutes each; the tree of a document of
         // that size is built by the same code as that of the largest here
-        if std::fs::metadata(path).map_or(true, |m| m.len() > LARGEST_FILE) {
+        let metadata =
+            std::fs::metadata(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        if metadata.len() > LARGEST_FILE {
+            too_large += 1;
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
+        let bytes =
+            std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         // the large files get the walks from a few nodes only
         let ids = Vec::new();
         let began = std::time::Instant::now();
@@ -969,7 +975,8 @@ fn files_read_alike() {
             );
         }
     }
-    eprintln!("compact differential: {parsed} files");
+    eprintln!("compact differential: {parsed} files, {too_large} too large to check");
+    assert!(parsed > 0, "every file is larger than {LARGEST_FILE} bytes");
 }
 
 /// A document at the limits: the document with `count` nodes parses compact
