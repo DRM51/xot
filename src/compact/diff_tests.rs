@@ -1184,20 +1184,63 @@ const CALLED_ELSEWHERE: &[(&str, &str)] = &[
         "serialize_write_with_normalizer",
         "the HTML 5 serializer, in check_html",
     ),
+    ("compact_reader", "check_reader"),
+    ("place", "check_reader: CompactReader::place"),
 ];
+
+/// The names that the table calls and that are not public functions that
+/// take a node, with what they are.
+const NOT_PUBLIC: &[(&str, &str)] = &[(
+    "all_children",
+    "the crate's walk over the children with the attribute and namespace nodes",
+)];
+
+/// The sources of the crate: every `.rs` file under `src`, apart from the
+/// tests (`tests.rs`, the files named `*_tests.rs` and those of their
+/// directories), which hold no public function.
+fn sources() -> Vec<(std::path::PathBuf, String)> {
+    let mut sources = Vec::new();
+    let mut to_visit = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src"
+    ))];
+    while let Some(path) = to_visit.pop() {
+        let name = path
+            .file_stem()
+            .map_or(String::new(), |stem| stem.to_string_lossy().into_owned());
+        if name == "tests" || name.ends_with("_tests") {
+            continue;
+        }
+        if path.is_dir() {
+            let entries = std::fs::read_dir(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            to_visit.extend(entries.map(|entry| entry.unwrap().path()));
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            sources.push((path, source));
+        }
+    }
+    sources.sort();
+    sources
+}
 
 #[test]
 fn every_public_function_that_takes_a_node_is_called() {
-    let sources = [
-        include_str!("../access.rs"),
-        include_str!("../creation.rs"),
-        include_str!("../manipulation.rs"),
-        include_str!("../nameaccess.rs"),
-        include_str!("../valueaccess.rs"),
-        include_str!("../serialize.rs"),
-        include_str!("../parsedtree.rs"),
-        include_str!("../output/xml_serializer.rs"),
-    ];
+    let sources = sources();
+    // the files of the reads and changes are there, the tests are not
+    let has = |file: &str| sources.iter().any(|(path, _)| path.ends_with(file));
+    for file in [
+        "access.rs",
+        "manipulation.rs",
+        "valueaccess.rs",
+        "reader.rs",
+    ] {
+        assert!(has(file), "{file}");
+    }
+    for file in ["diff_tests.rs", "parse_tests.rs", "tests.rs", "table.rs"] {
+        assert!(!has(file), "{file}");
+    }
     let probes = Probes {
         names: Vec::new(),
         prefixes: Vec::new(),
@@ -1216,10 +1259,14 @@ fn every_public_function_that_takes_a_node_is_called() {
         .map(|name| name.split('#').next().unwrap())
         .collect();
     let elsewhere: HashSet<&str> = CALLED_ELSEWHERE.iter().map(|(name, _)| *name).collect();
+    let not_public: HashSet<&str> = NOT_PUBLIC.iter().map(|(name, _)| *name).collect();
     let mut all = HashSet::new();
     let mut missing = Vec::new();
-    for source in sources {
-        for name in functions_that_take_a_node(source) {
+    let mut files = 0;
+    for (_, source) in &sources {
+        let names = functions_that_take_a_node(source);
+        files += usize::from(!names.is_empty());
+        for name in names {
             if !called.contains(name.as_str()) && !elsewhere.contains(name.as_str()) {
                 missing.push(name.clone());
             }
@@ -1233,14 +1280,20 @@ fn every_public_function_that_takes_a_node_is_called() {
     let mut surplus: Vec<&str> = called
         .iter()
         .chain(elsewhere.iter())
-        .filter(|name| !all.contains(**name))
+        .filter(|name| !all.contains(**name) && !not_public.contains(**name))
         .copied()
         .collect();
     surplus.sort();
-    assert!(surplus.len() <= 12, "names of nothing: {surplus:?}");
+    assert!(surplus.is_empty(), "names of nothing: {surplus:?}");
+    // and each name that is not public is called and is not public
+    for name in &not_public {
+        assert!(called.contains(name), "not called: {name}");
+        assert!(!all.contains(*name), "public: {name}");
+    }
     eprintln!(
-        "compact differential: {} functions that take a node, {} reads, {} changes with a result, {} that panic",
+        "compact differential: {} functions that take a node in {files} of {} files, {} reads, {} changes with a result, {} that panic",
         all.len(),
+        sources.len(),
         reads.len(),
         changes.len(),
         panicking.len()
