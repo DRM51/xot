@@ -1022,15 +1022,17 @@
   out-of-line call; a node of a mutable tree takes a test and a branch. In an
   XSLT engine on top of Xot, with mutable trees only (release, two runs of
   21 interleaved rounds against the same program before compact trees),
-  transforms of a generated document with 100,000 entries run 1.013 times
-  the instructions to make a new result tree from it, 1.012 for a mapping,
-  1.019 for a copy template by template, 1.018 for a deep copy, 1.009 for a
-  count, and 1.015 for a lookup by key in a document with 5,000 entries;
-  making 80,000 elements in several namespaces 1.006; transforms of numbers
-  and strings without nodes 1.000, and a walk back along siblings 0.997. Their time (cycles)
-  read 0.99 to 1.05 (the copy by templates 1.04 to 1.05, the mapping 1.03 to
-  1.05), where a second copy of the program before read 0.98 to 1.02 on the
-  same transforms.
+  transforms of a generated document with 100,000 entries run 1.012 times
+  the instructions to make a new result tree from it, 1.008 for a mapping,
+  1.012 for a copy template by template, 0.987 for a deep copy, 1.006 for a
+  count, 1.002 to parse it alone, and 0.998 for a lookup by key in a
+  document with 5,000 entries; making 80,000 elements in several namespaces
+  0.991; transforms of numbers and strings without nodes 1.000, and a walk
+  back along siblings 0.995. Their time (cycles) read 0.97 to 1.07, where a
+  second copy of the program before read 0.99 to 1.02 on the same
+  transforms. Transforms without nodes, at the same instructions, read up
+  to 1.04, which the same code compiled in another place did not show:
+  most of the difference is where the code of the program lies.
 
 ## [0.31.2] - 2025-04-09
 
