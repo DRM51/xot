@@ -675,6 +675,75 @@ fn a_node_of_a_removed_tree_is_removed_and_names_its_panic() {
     assert_eq!(xot.children(again).count(), 1);
 }
 
+/// The panic of each read by value of `node`.
+fn read_panics(xot: &Xot, node: Node) -> Vec<String> {
+    vec![
+        panic_message(|| {
+            xot.view(node);
+        }),
+        panic_message(|| {
+            xot.value_type(node);
+        }),
+        panic_message(|| {
+            xot.text_str(node);
+        }),
+        panic_message(|| {
+            xot.element(node);
+        }),
+        panic_message(|| {
+            xot.comment_str(node);
+        }),
+        panic_message(|| {
+            xot.processing_instruction(node);
+        }),
+        panic_message(|| {
+            xot.namespace_node(node);
+        }),
+        panic_message(|| {
+            xot.attribute_node(node);
+        }),
+        panic_message(|| {
+            xot.node_name(node);
+        }),
+        panic_message(|| {
+            xot.string_value(node);
+        }),
+    ]
+}
+
+#[test]
+fn a_read_by_value_of_a_removed_node_names_its_panic() {
+    // a node without a live slot takes one branch in these reads, which
+    // tells a removed node of a mutable tree from a node of a compact tree
+    let mut xot = Xot::new();
+    let root = xot.parse("<a><b x='1'>t</b><!--c--><?p d?></a>").unwrap();
+    let a = xot.document_element(root).unwrap();
+    let nodes = xot.all_descendants(a).skip(1).collect::<Vec<_>>();
+    assert_eq!(nodes.len(), 5);
+    for &node in &nodes {
+        let mut xot = xot.clone();
+        let removed = if xot.is_attribute_node(node) {
+            xot.parent(node).unwrap()
+        } else {
+            node
+        };
+        xot.remove(removed).unwrap();
+        for message in read_panics(&xot, node) {
+            assert!(message.contains("Try to access a freed node"), "{message}");
+        }
+    }
+    let copy = xot
+        .parse_compact("<a><b x='1'>t</b><!--c--><?p d?></a>")
+        .unwrap();
+    let nodes = xot.all_descendants(copy).collect::<Vec<_>>();
+    xot.remove(copy).unwrap();
+    for node in nodes {
+        for message in read_panics(&xot, node) {
+            assert_eq!(message, "a node of a removed compact tree");
+        }
+    }
+}
+
 #[test]
 fn the_string_value_as_a_reader_of_views_and_texts_gets_it() {
     // what a reader outside this crate does for a string value through these

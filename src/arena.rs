@@ -1068,6 +1068,32 @@ impl<T> Arena<T> {
         }
     }
 
+    /// [`Arena::get`] with one branch for every node without a live slot:
+    /// `None` for a node of a compact tree, and also for a removed node or a
+    /// handle of no slot, which [`Arena::compact_node`] then tells apart. A
+    /// read of a node by value takes this, so that its inline code has a
+    /// single cold call for all three.
+    #[inline(always)]
+    pub(crate) fn try_live(&self, node_id: NodeId) -> Option<&T> {
+        let (chunk, place) = place(node_id.index1.get());
+        match &self.chunks.get(chunk as usize)?.slots.get(place)?.data {
+            SlotData::Live(data) => Some(data),
+            SlotData::Free(_) => None,
+        }
+    }
+
+    /// The registry, the key of the tree and the position plus one of a node
+    /// that [`Arena::try_live`] found no live slot for, which is a node of a
+    /// compact tree. For any other node this panics as [`Arena::get`] does.
+    #[inline(always)]
+    pub(crate) fn compact_node(&self, node_id: NodeId) -> (&Registry, u32, u32) {
+        if !node_id.is_compact() {
+            self.get(node_id);
+            unreachable!("a node with a live slot");
+        }
+        (&self.compact, node_id.generation, node_id.index1.get())
+    }
+
     /// The previous sibling of a node of a compact tree, in a walk back that
     /// took `steps` steps.
     #[inline(always)]

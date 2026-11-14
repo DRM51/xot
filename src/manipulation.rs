@@ -287,7 +287,7 @@ impl Xot {
     pub fn any_append(&mut self, parent: Node, child: Node) -> Result<Node, Error> {
         self.check_changeable(parent)?;
         self.check_changeable(child)?;
-        match self.value_type(child) {
+        match self.stored_value_type(child) {
             ValueType::Namespace => self.append_namespace_node(parent, child),
             ValueType::Attribute => self.append_attribute_node(parent, child),
             _ => {
@@ -1091,14 +1091,14 @@ impl Xot {
             Error::InvalidOperation("Cannot create siblings for document node".into())
         })?;
         if !matches!(
-            self.value_type(parent),
+            self.stored_value_type(parent),
             ValueType::Element | ValueType::Document
         ) {
             return Err(Error::InvalidOperation(
                 "Cannot add children to non-element and non-document node".into(),
             ));
         }
-        match self.value_type(child) {
+        match self.stored_value_type(child) {
             ValueType::Document => {
                 return Err(Error::InvalidOperation("Cannot move document node".into()));
             }

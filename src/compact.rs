@@ -30,6 +30,7 @@ use crate::arena::{NodeEdge, NodeId, FIRST, NEXT, PARENT, PREVIOUS};
 use crate::id::IdIndex;
 use crate::parsedtree::ParsedTree;
 use crate::xmlvalue::{Namespace, NodeView, ValueType};
+use crate::xotdata::XmlArena;
 use crate::{NameId, NamespaceId, PrefixId};
 
 pub mod reader;
@@ -1244,56 +1245,25 @@ pub(crate) fn parsed_tree_arm(registry: &Registry, key: u32) -> ParsedTree {
     registry.tree(key).parsed_tree(key)
 }
 
-/// What [`view_arm`] gives: a node by value, in a type of its own, which is
-/// the only one to be written through memory.
-pub(crate) struct ArmView<'a> {
-    kind: u32,
-    a: u32,
-    b: u32,
-    text: &'a str,
-}
-
-impl<'a> ArmView<'a> {
-    /// The node as a [`NodeView`].
-    #[inline(always)]
-    pub(crate) fn into_view(self) -> NodeView<'a> {
-        let ArmView { kind, a, b, text } = self;
-        match kind {
-            KIND_DOCUMENT => NodeView::Document,
-            KIND_ELEMENT => NodeView::Element(NameId(a)),
-            KIND_TEXT => NodeView::Text(text),
-            KIND_ATTRIBUTE => NodeView::Attribute(NameId(a), text),
-            KIND_NAMESPACE => {
-                NodeView::Namespace(PrefixId::to_id(a as usize), NamespaceId::to_id(b as usize))
-            }
-            KIND_COMMENT => NodeView::Comment(text),
-            _ => NodeView::ProcessingInstruction(NameId(a), (b != NO_DATA).then_some(text)),
-        }
-    }
-}
+/// What [`view_arm`] gives: a node by value, in a type of its own. The read
+/// that calls the arm copies the view out of it, so that the arm writes into a
+/// place of its own and never into the result that the read of a node with a
+/// slot gives in registers.
+pub(crate) struct ArmView<'a>(pub(crate) NodeView<'a>);
 
 /// A node by value.
 #[cold]
 #[inline(never)]
-pub(crate) fn view_arm(registry: &Registry, key: u32, index1: u32) -> ArmView<'_> {
-    let tree = registry.tree(key);
-    let record = tree.record(place_of(index1));
-    let (a, b) = (record.a, record.b);
-    let kind = record.kind();
-    let text = match kind {
-        KIND_TEXT => tree.text(record),
-        KIND_ATTRIBUTE => tree.value(b),
-        KIND_COMMENT => tree.value(a),
-        KIND_PROCESSING_INSTRUCTION if b != NO_DATA => tree.value(b),
-        _ => "",
-    };
-    ArmView { kind, a, b, text }
+pub(crate) fn view_arm(arena: &XmlArena, node_id: NodeId) -> ArmView<'_> {
+    let (registry, key, index1) = arena.compact_node(node_id);
+    ArmView(registry.tree(key).view(place_of(index1)))
 }
 
 /// The type of a node.
 #[cold]
 #[inline(never)]
-pub(crate) fn value_type_arm(registry: &Registry, key: u32, index1: u32) -> ValueType {
+pub(crate) fn value_type_arm(arena: &XmlArena, node_id: NodeId) -> ValueType {
+    let (registry, key, index1) = arena.compact_node(node_id);
     value_type_of(registry.tree(key).kind(place_of(index1)))
 }
 
@@ -1314,7 +1284,8 @@ const fn value_type_of(kind: u32) -> ValueType {
 /// The text of a text node.
 #[cold]
 #[inline(never)]
-pub(crate) fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
+pub(crate) fn text_arm(arena: &XmlArena, node_id: NodeId) -> Option<&str> {
+    let (registry, key, index1) = arena.compact_node(node_id);
     let tree = registry.tree(key);
     let record = tree.record(place_of(index1));
     (record.kind() == KIND_TEXT).then(|| tree.text(record))
@@ -1323,7 +1294,8 @@ pub(crate) fn text_arm(registry: &Registry, key: u32, index1: u32) -> Option<&st
 /// The text of a comment.
 #[cold]
 #[inline(never)]
-pub(crate) fn comment_arm(registry: &Registry, key: u32, index1: u32) -> Option<&str> {
+pub(crate) fn comment_arm(arena: &XmlArena, node_id: NodeId) -> Option<&str> {
+    let (registry, key, index1) = arena.compact_node(node_id);
     let tree = registry.tree(key);
     let record = tree.record(place_of(index1));
     (record.kind() == KIND_COMMENT).then(|| tree.value(record.a))
@@ -1332,7 +1304,8 @@ pub(crate) fn comment_arm(registry: &Registry, key: u32, index1: u32) -> Option<
 /// The name of an element.
 #[cold]
 #[inline(never)]
-pub(crate) fn element_name_arm(registry: &Registry, key: u32, index1: u32) -> Option<NameId> {
+pub(crate) fn element_name_arm(arena: &XmlArena, node_id: NodeId) -> Option<NameId> {
+    let (registry, key, index1) = arena.compact_node(node_id);
     let record = registry.tree(key).record(place_of(index1));
     (record.kind() == KIND_ELEMENT).then_some(NameId(record.a))
 }
@@ -1341,7 +1314,8 @@ pub(crate) fn element_name_arm(registry: &Registry, key: u32, index1: u32) -> Op
 /// instruction.
 #[cold]
 #[inline(never)]
-pub(crate) fn node_name_arm(registry: &Registry, key: u32, index1: u32) -> Option<NameId> {
+pub(crate) fn node_name_arm(arena: &XmlArena, node_id: NodeId) -> Option<NameId> {
+    let (registry, key, index1) = arena.compact_node(node_id);
     let record = registry.tree(key).record(place_of(index1));
     matches!(
         record.kind(),
@@ -1353,7 +1327,8 @@ pub(crate) fn node_name_arm(registry: &Registry, key: u32, index1: u32) -> Optio
 /// A namespace node.
 #[cold]
 #[inline(never)]
-pub(crate) fn namespace_arm(registry: &Registry, key: u32, index1: u32) -> Option<Namespace> {
+pub(crate) fn namespace_arm(arena: &XmlArena, node_id: NodeId) -> Option<Namespace> {
+    let (registry, key, index1) = arena.compact_node(node_id);
     match registry.tree(key).view(place_of(index1)) {
         NodeView::Namespace(prefix_id, namespace_id) => Some(Namespace {
             prefix_id,
@@ -1366,7 +1341,8 @@ pub(crate) fn namespace_arm(registry: &Registry, key: u32, index1: u32) -> Optio
 /// An attribute node: its name and value.
 #[cold]
 #[inline(never)]
-pub(crate) fn attribute_arm(registry: &Registry, key: u32, index1: u32) -> Option<(NameId, &str)> {
+pub(crate) fn attribute_arm(arena: &XmlArena, node_id: NodeId) -> Option<(NameId, &str)> {
+    let (registry, key, index1) = arena.compact_node(node_id);
     match registry.tree(key).view(place_of(index1)) {
         NodeView::Attribute(name_id, value) => Some((name_id, value)),
         _ => None,
@@ -1377,10 +1353,10 @@ pub(crate) fn attribute_arm(registry: &Registry, key: u32, index1: u32) -> Optio
 #[cold]
 #[inline(never)]
 pub(crate) fn processing_instruction_arm(
-    registry: &Registry,
-    key: u32,
-    index1: u32,
+    arena: &XmlArena,
+    node_id: NodeId,
 ) -> Option<(NameId, Option<&str>)> {
+    let (registry, key, index1) = arena.compact_node(node_id);
     match registry.tree(key).view(place_of(index1)) {
         NodeView::ProcessingInstruction(target, data) => Some((target, data)),
         _ => None,

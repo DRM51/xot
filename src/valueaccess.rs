@@ -58,12 +58,12 @@ impl Xot {
     #[inline(always)]
     pub fn view(&self, node: Node) -> NodeView<'_> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(value) => value.view(),
-            // the arm has a type of its own to write to: if it wrote into the
-            // result, a node with a slot would read the result through memory
-            None => compact::view_arm(self.arena.compact(), node_id.generation(), node_id.index1())
-                .into_view(),
+            // the arm writes into a type of its own, copied out here: if it
+            // wrote into the result, a node with a slot would read the result
+            // through memory
+            None => compact::view_arm(&self.arena, node_id).0,
         }
     }
 
@@ -106,17 +106,21 @@ impl Xot {
         self.arena.get_mut(node_id.get())
     }
 
+    /// [`Xot::value_type`] of a node with a stored value, as the changes read
+    /// it after their checks: a node of a compact tree has none, and this
+    /// panics for one.
+    #[inline]
+    pub(crate) fn stored_value_type(&self, node: Node) -> ValueType {
+        self.value(node).value_type()
+    }
+
     /// Get the [`ValueType`](crate::xmlvalue::ValueType) of a node.
     #[inline]
     pub fn value_type(&self, node: Node) -> ValueType {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(value) => value.value_type(),
-            None => compact::value_type_arm(
-                self.arena.compact(),
-                node_id.generation(),
-                node_id.index1(),
-            ),
+            None => compact::value_type_arm(&self.arena, node_id),
         }
     }
 
@@ -270,10 +274,10 @@ impl Xot {
     #[inline]
     pub fn text_str(&self, node: Node) -> Option<&str> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(Value::Text(text)) => Some(text.get()),
             Some(_) => None,
-            None => compact::text_arm(self.arena.compact(), node_id.generation(), node_id.index1()),
+            None => compact::text_arm(&self.arena, node_id),
         }
     }
 
@@ -343,15 +347,10 @@ impl Xot {
     #[inline(always)]
     pub fn element(&self, node: Node) -> Option<Element> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(Value::Element(element)) => Some(*element),
             Some(_) => None,
-            None => compact::element_name_arm(
-                self.arena.compact(),
-                node_id.generation(),
-                node_id.index1(),
-            )
-            .map(Element::new),
+            None => compact::element_name_arm(&self.arena, node_id).map(Element::new),
         }
     }
 
@@ -471,12 +470,10 @@ impl Xot {
     #[inline]
     pub fn comment_str(&self, node: Node) -> Option<&str> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(Value::Comment(comment)) => Some(comment.get()),
             Some(_) => None,
-            None => {
-                compact::comment_arm(self.arena.compact(), node_id.generation(), node_id.index1())
-            }
+            None => compact::comment_arm(&self.arena, node_id),
         }
     }
 
@@ -511,18 +508,14 @@ impl Xot {
     #[inline]
     pub fn processing_instruction(&self, node: Node) -> Option<ProcessingInstructionView<'_>> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(Value::ProcessingInstruction(pi)) => {
                 Some(ProcessingInstructionView::new(pi.target(), pi.data()))
             }
             Some(_) => None,
             // a type of its own for the arm, as in `Xot::view`
-            None => compact::processing_instruction_arm(
-                self.arena.compact(),
-                node_id.generation(),
-                node_id.index1(),
-            )
-            .map(|(target, data)| ProcessingInstructionView::new(target, data)),
+            None => compact::processing_instruction_arm(&self.arena, node_id)
+                .map(|(target, data)| ProcessingInstructionView::new(target, data)),
         }
     }
 
@@ -545,12 +538,10 @@ impl Xot {
     #[inline]
     pub fn namespace_node(&self, node: Node) -> Option<Namespace> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(Value::Namespace(namespace)) => Some(*namespace),
             Some(_) => None,
-            None => {
-                compact::namespace_arm(self.arena.compact(), node_id.generation(), node_id.index1())
-            }
+            None => compact::namespace_arm(&self.arena, node_id),
         }
     }
 
@@ -587,16 +578,14 @@ impl Xot {
     #[inline]
     pub fn attribute_node(&self, node: Node) -> Option<AttributeView<'_>> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(Value::Attribute(attribute)) => {
                 Some(AttributeView::new(attribute.name(), attribute.value()))
             }
             Some(_) => None,
             // a type of its own for the arm, as in `Xot::view`
-            None => {
-                compact::attribute_arm(self.arena.compact(), node_id.generation(), node_id.index1())
-                    .map(|(name, value)| AttributeView::new(name, value))
-            }
+            None => compact::attribute_arm(&self.arena, node_id)
+                .map(|(name, value)| AttributeView::new(name, value)),
         }
     }
 
@@ -629,7 +618,7 @@ impl Xot {
     /// This is defined by the `string-value` property in
     /// <https://www.w3.org/TR/xpath-datamodel-31>
     pub fn string_value(&self, node: Node) -> String {
-        let Some(value) = self.arena.try_get(node.get()) else {
+        let Some(value) = self.arena.try_live(node.get()) else {
             return self.compact_string_value(node);
         };
         match value {
@@ -649,6 +638,8 @@ impl Xot {
     #[cold]
     #[inline(never)]
     fn compact_string_value(&self, node: Node) -> String {
+        // a removed node of a mutable tree panics here as in `Xot::value`
+        self.arena.compact_node(node.get());
         let reader = self.compact_reader(node).expect("a node of a compact tree");
         let place = reader.place(node).expect("a node of its tree");
         reader.string_value(place).into_owned()

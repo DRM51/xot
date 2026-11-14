@@ -107,9 +107,44 @@ where
     /// This is an attribute or namespace node. This node has the
     /// element node as a parent, even though it's not in `xot.children(parent)`.
     pub fn get_node(&self, key: impl Into<K> + Copy) -> Option<Node> {
+        if self.is_compact() {
+            return self.compact_get_node(key.into());
+        }
+        A::entries(self.xot, self.parent)
+            .find(|(_, value)| A::key(value) == key.into())
+            .map(|(node, _)| node)
+    }
+
+    // whether the map is that of a node of a compact tree: the reads of one
+    // key test this once and walk the stored values of any other node
+    #[inline(always)]
+    fn is_compact(&self) -> bool {
+        self.parent.get().is_compact()
+    }
+
+    // `get_node`, `get` and `contains_key` of the map of a node of a compact
+    // tree, each returning what its read returns, so that the read ends in
+    // the call
+    #[cold]
+    #[inline(never)]
+    fn compact_get_node(&self, key: K) -> Option<Node> {
         self.entries()
-            .find(|(_, found, _)| *found == key.into())
+            .find(|(_, found, _)| *found == key)
             .map(|(node, _, _)| node)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_get(&self, key: K) -> Option<A::Read<'a>> {
+        self.entries()
+            .find(|(_, found, _)| *found == key)
+            .map(|(_, _, read)| read)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact_contains_key(&self, key: K) -> bool {
+        self.entries().any(|(_, found, _)| found == key)
     }
 
     /// Returns the number of entries in the map, also referred to as its 'length'.
@@ -126,7 +161,15 @@ where
 
     /// Return `true` if an equivalent to `key` exists in the map.
     pub fn contains_key(&self, key: impl Into<K> + Copy) -> bool {
-        self.entries().any(|(_, found, _)| found == key.into())
+        if self.is_compact() {
+            return self.compact_contains_key(key.into());
+        }
+        for (_, value) in A::entries(self.xot, self.parent) {
+            if A::key(value) == key.into() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Return the value stored for `key`, if it is present, else `None`.
@@ -134,9 +177,12 @@ where
     /// The value is read by value: a string slice for an attribute, a
     /// [`NamespaceId`](crate::NamespaceId) for a namespace.
     pub fn get(&self, key: impl Into<K> + Copy) -> Option<A::Read<'a>> {
-        self.entries()
-            .find(|(_, found, _)| *found == key.into())
-            .map(|(_, _, read)| read)
+        if self.is_compact() {
+            return self.compact_get(key.into());
+        }
+        A::entries(self.xot, self.parent)
+            .find(|(_, value)| A::key(value) == key.into())
+            .map(|(_, value)| A::read(value))
     }
 
     /// An iterator visiting all key-value pairs in insertion order. The iterator element type is

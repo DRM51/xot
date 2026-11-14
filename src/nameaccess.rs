@@ -425,7 +425,7 @@ impl Xot {
     /// For anything else, it's `None`.
     pub fn node_name(&self, node: Node) -> Option<NameId> {
         let node_id = node.get();
-        match self.arena.try_get(node_id) {
+        match self.arena.try_live(node_id) {
             Some(Value::Element(element)) => Some(element.name()),
             Some(Value::Text(..)) => None,
             Some(Value::ProcessingInstruction(pi)) => Some(pi.target()),
@@ -433,9 +433,7 @@ impl Xot {
             Some(Value::Document) => None,
             Some(Value::Attribute(attribute)) => Some(attribute.name()),
             Some(Value::Namespace(_)) => None,
-            None => {
-                compact::node_name_arm(self.arena.compact(), node_id.generation(), node_id.index1())
-            }
+            None => compact::node_name_arm(&self.arena, node_id),
         }
     }
 
