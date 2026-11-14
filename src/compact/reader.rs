@@ -371,6 +371,7 @@ impl<'a> CompactReader<'a> {
     pub fn following_siblings(self, place: u32) -> FollowingSiblings<'a> {
         FollowingSiblings {
             tree: self.tree,
+            nodes: BoxOfLast::NONE,
             next: place,
             tail: self
                 .tree
@@ -408,6 +409,52 @@ impl<'a> CompactReader<'a> {
     pub fn has_previous_sibling_array(self) -> bool {
         self.tree.previous.get().is_some()
     }
+}
+
+/// The box of the node that [`FollowingSiblings`] read last. The next
+/// sibling is mostly in the same box, and a step then waits for the read of
+/// one node, not for the read of its box first. (A walk through the children
+/// of a node is mostly short, and is faster without it: its first step would
+/// read the box out of line.)
+#[derive(Clone, Copy)]
+struct BoxOfLast<'a> {
+    /// The nodes of the box, none before the first step.
+    nodes: &'a [Record],
+    /// The place of the first node of `nodes`.
+    first: u32,
+}
+
+impl std::fmt::Debug for BoxOfLast<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BoxOfLast {{ first: {} }}", self.first)
+    }
+}
+
+impl<'a> BoxOfLast<'a> {
+    const NONE: BoxOfLast<'static> = BoxOfLast {
+        nodes: &[],
+        first: 0,
+    };
+
+    /// The node at `place` of `tree`.
+    #[inline(always)]
+    fn record(&mut self, tree: &'a CompactTree, place: u32) -> &'a Record {
+        match self.nodes.get(place.wrapping_sub(self.first) as usize) {
+            Some(record) => record,
+            None => {
+                self.nodes = box_of(tree, place);
+                self.first = place & !BOX_MASK;
+                &self.nodes[(place & BOX_MASK) as usize]
+            }
+        }
+    }
+}
+
+/// The box of the node at `place`, for a walk that keeps the box it reads.
+#[cold]
+#[inline(never)]
+fn box_of(tree: &CompactTree, place: u32) -> &[Record] {
+    &tree.boxes[(place >> BOX_BITS) as usize]
 }
 
 /// See [`CompactReader::children`].
@@ -479,6 +526,7 @@ impl Iterator for Ancestors<'_> {
 #[derive(Clone, Debug)]
 pub struct FollowingSiblings<'a> {
     tree: &'a CompactTree,
+    nodes: BoxOfLast<'a>,
     next: u32,
     tail: u32,
 }
@@ -492,7 +540,7 @@ impl Iterator for FollowingSiblings<'_> {
         if place > self.tail {
             return None;
         }
-        self.next = self.tree.record(place).end() + 1;
+        self.next = self.nodes.record(self.tree, place).end() + 1;
         Some(place)
     }
 }

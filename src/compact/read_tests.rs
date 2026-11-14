@@ -1022,6 +1022,45 @@ fn a_scan_for_a_name_goes_over_boxes() {
 }
 
 #[test]
+fn a_walk_along_following_siblings_goes_over_boxes() {
+    let doc = business_document(4000);
+    let mut xot = Xot::new();
+    let parsed = xot.parse(&doc).unwrap();
+    let copy = xot.parse_compact(&doc).unwrap();
+    let reader = xot.compact_reader(copy).unwrap();
+    let parsed_tree = xot.parsed_tree(parsed).unwrap();
+    let root = reader
+        .children(0)
+        .find(|&child| reader.is_element(child))
+        .unwrap();
+    let children: Vec<u32> = reader.children(root).collect();
+    // the children of the root are in both boxes
+    assert!(children.first().unwrap() >> 16 == 0 && children.last().unwrap() >> 16 > 0);
+    let boundary = children.iter().position(|&child| child >> 16 > 0).unwrap();
+    for start in [0, boundary - 2, boundary - 1, boundary, children.len() - 1] {
+        let place = children[start];
+        let walk: Vec<u32> = reader.following_siblings(place).collect();
+        assert_eq!(walk, children[start..]);
+        // as the walks of a Xot give them, on the compact tree and on the
+        // mutable parse
+        let node = reader.node(place);
+        assert_eq!(
+            walk,
+            xot.following_siblings(node)
+                .map(|node| reader.place(node).unwrap())
+                .collect::<Vec<_>>()
+        );
+        let mutable = parsed_tree.node(place as usize).unwrap();
+        assert_eq!(
+            walk,
+            xot.following_siblings(mutable)
+                .map(|node| parsed_tree.index(node).unwrap() as u32)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn a_reader_is_for_a_compact_tree_only() {
     let mut xot = Xot::new();
     let parsed = xot.parse("<a/>").unwrap();
