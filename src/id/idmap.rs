@@ -77,6 +77,11 @@ impl<K: Copy + IdIndex<K>, V: Eq + std::hash::Hash + Clone> IdMap<K, V> {
     pub(crate) fn get_value(&self, id: K) -> &V {
         &self.by_id[K::from_id(id)]
     }
+
+    /// The number of entries.
+    pub(crate) fn len(&self) -> usize {
+        self.by_id.len()
+    }
 }
 
 #[cfg(test)]

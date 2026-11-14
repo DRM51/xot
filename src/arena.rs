@@ -600,6 +600,11 @@ impl<T> Arena<T> {
         }
     }
 
+    /// The number of slots, live or free.
+    pub(crate) fn slots(&self) -> u32 {
+        self.len
+    }
+
     /// The compact trees.
     #[inline(always)]
     pub(crate) fn compact(&self) -> &Registry {

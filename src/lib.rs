@@ -105,4 +105,4 @@ pub use xmlvalue::{
     Attribute, AttributeView, Comment, Element, MutableElement, MutableNamespace, Namespace,
     NodeView, Prefixes, ProcessingInstruction, ProcessingInstructionView, Text, Value, ValueType,
 };
-pub use xotdata::{Node, Xot};
+pub use xotdata::{Node, TableSizes, Xot};

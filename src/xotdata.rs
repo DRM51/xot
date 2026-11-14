@@ -109,6 +109,53 @@ impl Xot {
     }
 }
 
+/// How much a [`Xot`] holds, as [`Xot::table_sizes`] gives it.
+///
+/// None of these shrinks: a name, namespace or prefix stays once
+/// it is made, and a slot of a removed node is reused, not given back. A
+/// program that keeps one `Xot` for a long time can read them to decide when
+/// to start a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TableSizes {
+    /// The names: [`NameId`]s.
+    pub names: usize,
+    /// The namespaces: [`NamespaceId`]s.
+    pub namespaces: usize,
+    /// The prefixes: [`PrefixId`]s.
+    pub prefixes: usize,
+    /// The slots for the nodes of mutable trees, live or free. The nodes of
+    /// compact trees take no slots.
+    pub arena_slots: usize,
+}
+
+impl Xot {
+    /// How many names, namespaces, prefixes and slots this `Xot` holds.
+    ///
+    /// ```rust
+    /// let mut xot = xot::Xot::new();
+    /// let before = xot.table_sizes();
+    /// let document = xot.parse("<a xmlns='urn:example:a'><b c='1'/></a>").unwrap();
+    /// let after = xot.table_sizes();
+    /// // `a`, `b` and `c`
+    /// assert_eq!(after.names, before.names + 3);
+    /// assert_eq!(after.namespaces, before.namespaces + 1);
+    /// assert_eq!(after.prefixes, before.prefixes);
+    /// // the document, the two elements, a namespace node and an attribute
+    /// assert_eq!(after.arena_slots, before.arena_slots + 5);
+    /// xot.remove(document).unwrap();
+    /// assert_eq!(xot.table_sizes(), after);
+    /// ```
+    pub fn table_sizes(&self) -> TableSizes {
+        TableSizes {
+            names: self.name_lookup.len(),
+            namespaces: self.namespace_lookup.len(),
+            prefixes: self.prefix_lookup.len(),
+            arena_slots: self.arena.slots() as usize,
+        }
+    }
+}
+
 impl Default for Xot {
     fn default() -> Self {
         Self::new()

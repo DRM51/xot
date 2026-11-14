@@ -273,6 +273,12 @@
   the trees no longer kept, in the order of the drops; a dropped tree is
   never kept again.
 
+- `Xot::table_sizes` gives a `TableSizes` with the number of names,
+  namespaces and prefixes the `Xot` holds and the slots of its arena, live or
+  free. These never shrink, so a program that keeps one `Xot` for a long time
+  can read them to decide when to start a new one. Each is read in constant
+  time.
+
 ### Bugs fixed
 
 - `NameId`, `PrefixId` and `NamespaceId` were 16 bits, and a `Xot` that had

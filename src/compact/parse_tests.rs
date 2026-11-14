@@ -615,3 +615,23 @@ fn a_clone_of_a_xot_keeps_its_compact_trees() {
     assert!(!xot.is_removed(document));
     assert_eq!(xot.children(document).count(), 1);
 }
+
+#[test]
+fn a_compact_tree_takes_no_slots_in_the_table_sizes() {
+    let mut xot = Xot::new();
+    let before = xot.table_sizes();
+    let document = xot
+        .parse_compact("<record xmlns='urn:example:r'><item tag='a'/></record>")
+        .unwrap();
+    assert!(xot.is_compact(document));
+    let after = xot.table_sizes();
+    assert_eq!(after.arena_slots, before.arena_slots);
+    assert_eq!(after.names, before.names + 3);
+    assert_eq!(after.namespaces, before.namespaces + 1);
+    assert_eq!(after.prefixes, before.prefixes);
+    let copy = xot.clone_node(document);
+    assert_eq!(
+        xot.table_sizes().arena_slots,
+        before.arena_slots + xot.all_descendants(copy).count()
+    );
+}
