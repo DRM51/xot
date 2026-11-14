@@ -1120,12 +1120,13 @@ impl<T> Arena<T> {
     /// The data of the node in the slot of `node_id`, to change.
     ///
     /// Panics if that node is removed, or is a node of a compact tree, which
-    /// the comparison of the read of the slot finds.
+    /// the comparison of the read of the slot finds; for a node of a removed
+    /// compact tree, with the message of a read of it.
     #[inline]
     pub(crate) fn get_mut(&mut self, node_id: NodeId) -> &mut T {
         let (chunk, place) = place(node_id.index1.get());
         let Some(chunk) = self.chunks.get_mut(chunk as usize) else {
-            compact::read_only()
+            compact::read_only_arm(&self.compact, node_id.generation)
         };
         match &mut chunk.slots[place].data {
             SlotData::Live(data) => data,

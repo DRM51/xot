@@ -1942,7 +1942,10 @@ impl Xot {
 /// - [`Xot::remove`] of the document node drops the whole tree and its memory
 ///   at once. Removing any other node of the tree gives the read-only error.
 /// - After that, [`Xot::is_removed`] of a handle of the tree is true and any
-///   other read of it panics, by name.
+///   other read of it panics, with the message "a node of a removed compact
+///   tree". So do `Xot::remove`, the changes without a `Result` and the `_mut`
+///   accessors; the other changes with a `Result` give the read-only error, as
+///   for a node of a live compact tree.
 ///   A removal does not add to [`Xot::dropped_parsed_trees`].
 /// - [`Xot::parsed_tree`] gives every node of a compact tree its tree, as long
 ///   as the tree is there.

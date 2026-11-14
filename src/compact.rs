@@ -976,6 +976,27 @@ pub(crate) fn read_only() -> ! {
     panic!("a node of a compact tree cannot be changed")
 }
 
+/// A change of a node of the tree with `key` that has no `Result` to give the
+/// read-only error in: the panic of a removed tree if the tree was removed,
+/// as for a read, and else the read-only panic.
+#[cold]
+#[inline(never)]
+pub(crate) fn read_only_arm(registry: &Registry, key: u32) -> ! {
+    check_tree(registry, key);
+    read_only()
+}
+
+/// The check that the tree with `key` is there, for
+/// [`Xot::remove`](crate::Xot::remove) of a node of it: it panics, as a read
+/// does, if the tree was removed.
+#[cold]
+#[inline(never)]
+pub(crate) fn check_tree(registry: &Registry, key: u32) {
+    if registry.get(key).is_none() {
+        removed_tree();
+    }
+}
+
 /// A read of the stored value of a node of the tree with `key`.
 #[cold]
 #[inline(never)]

@@ -41,7 +41,13 @@ use crate::xmlvalue::{Value, ValueCategory, ValueType};
 /// [`Error::ReadOnly`](crate::Error::ReadOnly) for one of its nodes, and each
 /// of them without a `Result` panics for it, with the message "a node of a
 /// compact tree cannot be changed". So does each `_mut` accessor. The only
-/// change of a compact tree is [`Xot::remove`] of its document node.
+/// change of a compact tree is [`Xot::remove`] of its document node. After
+/// that, `Xot::remove` of a node of the removed tree, each method without a
+/// `Result` and each `_mut` accessor panic for it with the message "a node of
+/// a removed compact tree", as a read of it does. The other methods with a
+/// `Result` still give the read-only error for it: they only test whether a
+/// node is one of a compact tree, so that a change of a mutable tree costs
+/// nothing more.
 ///
 /// Text node consolidation example:
 /// ```rust
@@ -71,6 +77,10 @@ use crate::xmlvalue::{Value, ValueCategory, ValueType};
 impl Xot {
     /// The read-only error if `node` is a node of a compact tree. Each change
     /// with a `Result` makes this test once when it starts.
+    ///
+    /// It does not look for the tree: a node of a removed compact tree gets
+    /// the read-only error too. A look, even out of line, makes the changes
+    /// of mutable trees that inline this test run more instructions.
     #[inline(always)]
     pub(crate) fn check_changeable(&self, node: Node) -> Result<(), Error> {
         if node.get().is_compact() {
@@ -80,11 +90,12 @@ impl Xot {
     }
 
     /// The panic of a change without a `Result` if `node` is a node of a
-    /// compact tree.
+    /// compact tree; the panic of a read if its tree was removed.
     #[inline(always)]
     pub(crate) fn assert_changeable(&self, node: Node) {
-        if node.get().is_compact() {
-            compact::read_only();
+        let node_id = node.get();
+        if node_id.is_compact() {
+            compact::read_only_arm(self.arena.compact(), node_id.generation());
         }
     }
 
@@ -525,12 +536,13 @@ impl Xot {
     /// Remove the document node of a compact tree: the tree goes, with its
     /// memory. Any other node of the tree stays, with the read-only error.
     ///
-    /// Panics if the tree of the document node is removed already.
+    /// Panics if the tree of the node is removed already.
     #[cold]
     #[inline(never)]
     fn remove_compact(&mut self, node: Node) -> Result<(), Error> {
         let node_id = node.get();
         if node_id.index1() != compact::FIRST_INDEX1 {
+            compact::check_tree(self.arena.compact(), node_id.generation());
             return Err(Error::ReadOnly(node));
         }
         if !self.arena.compact_mut().remove(node_id.generation()) {

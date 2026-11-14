@@ -735,6 +735,34 @@ fn check_removal(forms: &mut Forms) {
     for &node in &live {
         assert!(!xot.is_removed(node));
     }
+    // a node of the removed tree: `remove` panics as a read of it does, and
+    // the other changes with a `Result` give the read-only error, as for a
+    // node of a live tree
+    let args = mutations::Args::new(&mut forms.xot);
+    let mutable = forms.xot.new_element(args.name);
+    for (i, &handle) in nodes.iter().enumerate().take(8) {
+        let other = nodes[(i * 3 + 1) % nodes.len()];
+        for (name, change) in mutations::changes() {
+            let result = quiet(|| change(&mut forms.xot, &args, handle, mutable, other));
+            match result {
+                Err(message) if name == "remove" => {
+                    assert_eq!(message, REMOVED, "{name} of a removed node")
+                }
+                Ok(Err(crate::Error::ReadOnly(node))) if name != "remove" => {
+                    assert!(node == handle || node == other, "{name} of a removed node");
+                }
+                other => panic!("{name} of a removed node: {other:?}"),
+            }
+        }
+        for (name, change) in mutations::panicking() {
+            assert_eq!(
+                quiet(|| change(&mut forms.xot, &args, handle)),
+                Err(REMOVED.to_string()),
+                "{name} of a removed node"
+            );
+        }
+    }
+    assert!(forms.xot.children(mutable).next().is_none());
 }
 
 /// One document through every check. `ids` are the `xml:id` values it holds.

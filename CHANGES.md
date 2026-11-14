@@ -180,8 +180,11 @@
   - `Xot::remove` of its document node drops the tree and its memory at once,
     and does not add to `Xot::dropped_parsed_trees`. Removing any other node
     gives the read-only error. After that a handle of the tree is
-    `Xot::is_removed`, and any other read of it panics with the message `a node
-    of a removed compact tree`.
+    `Xot::is_removed`, and any other read of it panics with the message `a
+    node of a removed compact tree`. So do `Xot::remove`, the changes without
+    a `Result` and the `_mut` accessors; the other changes that return a
+    `Result` give `Error::ReadOnly`, as for a node of a live compact tree, so
+    that their test costs a change of a mutable tree nothing more.
   - `Xot::clone_node` of one of its nodes makes a mutable tree.
 
   A compact tree has at most 2^29 nodes, and a `Xot` holds at most 2^20 live

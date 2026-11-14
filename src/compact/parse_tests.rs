@@ -500,11 +500,36 @@ fn removing_the_document_node_drops_the_tree_and_nothing_else() {
         }),
         "a node of a removed compact tree"
     );
-    // a change of a removed node is a change of a compact node
+    // a change of a node of a removed tree panics as a read of it does,
+    // apart from the changes with a `Result` other than `remove`
     check_read_only(xot.detach(a), a);
+    let changes: [fn(&mut Xot, Node); 4] = [
+        |x: &mut Xot, n: Node| {
+            let _ = x.remove(n);
+        },
+        |x: &mut Xot, n: Node| {
+            let _ = x.value_mut(n);
+        },
+        |x: &mut Xot, n: Node| {
+            let _ = x.attributes_mut(n);
+        },
+        |x: &mut Xot, n: Node| {
+            let name = x.add_name("n");
+            x.set_element_name(n, name);
+        },
+    ];
+    for change in changes {
+        assert_eq!(
+            panic_message(|| change(&mut xot, a)),
+            "a node of a removed compact tree"
+        );
+    }
+    // and a change of a node of a live compact tree gives the read-only error
+    let c = xot.document_element(other).unwrap();
+    check_read_only(xot.detach(c), c);
     assert_eq!(
         panic_message(|| {
-            let _ = xot.value_mut(a);
+            let _ = xot.value_mut(c);
         }),
         READ_ONLY
     );
