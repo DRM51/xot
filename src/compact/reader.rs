@@ -6,7 +6,7 @@ use std::slice;
 use super::{
     handle, has_children, is_abnormal, place_of, CompactTree, Record, BOX_BITS, BOX_MASK,
     FIRST_INDEX1, KIND_ATTRIBUTE, KIND_DOCUMENT, KIND_ELEMENT, KIND_SHIFT, KIND_TEXT, NO_PARENT,
-    PREVIOUS,
+    PREVIOUS, STEPS_BEFORE_ARRAY,
 };
 use crate::xmlvalue::{NodeView, ValueType};
 use crate::xotdata::{Node, Xot};
@@ -66,10 +66,14 @@ use crate::NameId;
 /// # Ok::<(), xot::Error>(())
 /// ```
 ///
-/// A step back has no link to follow: [`Xot::previous_sibling`],
-/// [`Xot::last_child`], [`CompactReader::previous_sibling`],
-/// [`CompactReader::last_child`] and the walks back along siblings climb from a
-/// later node, in as many steps as the tree is deep there.
+/// A compact tree has an array of the previous sibling of each node only when
+/// a walk asks for it: [`Xot::previous_sibling`], [`Xot::last_child`],
+/// [`CompactReader::previous_sibling`] and [`CompactReader::last_child`] climb
+/// from a later node, in as many steps as the tree is deep there. A walk back
+/// along siblings ([`CompactReader::preceding_siblings`],
+/// [`CompactReader::reverse_children`], and the same walks of a [`Xot`]) climbs
+/// too, and makes the array after 64 steps: it takes 4 bytes for each node of
+/// the tree, until the tree goes.
 #[derive(Clone, Copy)]
 pub struct CompactReader<'a> {
     xot: &'a Xot,
@@ -395,6 +399,13 @@ impl<'a> CompactReader<'a> {
         };
         PrecedingSiblings::new(self.tree, last.unwrap_or(NO_PARENT), first)
     }
+
+    /// Whether a walk back along siblings has made the array of previous
+    /// siblings of this tree.
+    #[inline]
+    pub fn has_previous_sibling_array(self) -> bool {
+        self.tree.previous.get().is_some()
+    }
 }
 
 /// See [`CompactReader::children`].
@@ -493,12 +504,34 @@ pub struct PrecedingSiblings<'a> {
     next: u32,
     /// The sibling where the walk ends.
     tail: u32,
+    /// The steps so far, which tell when to make the array.
+    steps: u32,
+    /// The array of previous siblings, once there is one.
+    previous: Option<&'a [u32]>,
 }
 
 impl<'a> PrecedingSiblings<'a> {
     #[inline(always)]
     fn new(tree: &'a CompactTree, next: u32, tail: u32) -> Self {
-        PrecedingSiblings { tree, next, tail }
+        PrecedingSiblings {
+            tree,
+            next,
+            tail,
+            steps: 0,
+            previous: tree.previous.get().map(|previous| &**previous),
+        }
+    }
+
+    /// A step without the array, up to the step that makes it.
+    #[inline]
+    fn climb(&mut self, place: u32) -> u32 {
+        self.steps += 1;
+        if self.steps > STEPS_BEFORE_ARRAY {
+            let previous = self.tree.previous_array();
+            self.previous = Some(previous);
+            return previous[place as usize];
+        }
+        self.tree.previous_sibling(place).unwrap_or(NO_PARENT)
     }
 }
 
@@ -513,8 +546,10 @@ impl Iterator for PrecedingSiblings<'_> {
         }
         self.next = if place == self.tail {
             NO_PARENT
+        } else if let Some(previous) = self.previous {
+            previous[place as usize]
         } else {
-            self.tree.previous_sibling(place).unwrap_or(NO_PARENT)
+            self.climb(place)
         };
         Some(place)
     }

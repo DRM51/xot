@@ -22,6 +22,7 @@
 //! life.
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::OnceLock;
 
 use ahash::HashMap;
 
@@ -334,7 +335,16 @@ pub(crate) struct CompactTree {
     values: Buffer,
     /// The place of the element with each `xml:id` value, if there are any.
     ids: Option<Box<HashMap<Box<str>, u32>>>,
+    /// For each place, the place of the previous sibling, [`NO_PARENT`] for
+    /// none. A walk back along siblings makes this after
+    /// [`STEPS_BEFORE_ARRAY`] steps; a single read of a previous sibling never
+    /// does.
+    previous: OnceLock<Box<[u32]>>,
 }
+
+/// The steps along siblings that a walk back climbs, before it makes the
+/// array of the previous sibling of each node.
+const STEPS_BEFORE_ARRAY: u32 = 64;
 
 impl fmt::Debug for CompactTree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -620,6 +630,63 @@ impl CompactTree {
             return Cow::Borrowed(self.text(last));
         }
         self.texts.range(start, last.a, last.b)
+    }
+
+    /// The previous sibling of the node at `place`, namespace and attribute
+    /// nodes included, in a walk back along siblings that took `steps` steps:
+    /// from the array if there is one or if it is time to make it.
+    #[inline(always)]
+    fn previous_in_walk(&self, place: u32, steps: u32) -> Option<u32> {
+        let previous = match self.previous.get() {
+            Some(previous) => previous,
+            None if steps > STEPS_BEFORE_ARRAY => self.previous_array(),
+            None => return self.previous_sibling(place),
+        };
+        let previous = previous[place as usize];
+        (previous != NO_PARENT).then_some(previous)
+    }
+
+    /// The array of the previous sibling of each node, made if it is not
+    /// there yet.
+    #[inline]
+    fn previous_array(&self) -> &[u32] {
+        if self.previous.get().is_none() {
+            // two threads can come here at once: one keeps its array
+            let _ = self.previous.set(self.make_previous_array());
+        }
+        self.previous.get().expect("the array is there now")
+    }
+
+    /// The array of the previous sibling of each node, in one pass over the
+    /// nodes in document order: at any node, the open nodes are those with a
+    /// child so far on the path to it, each with its last child so far.
+    #[cold]
+    #[inline(never)]
+    fn make_previous_array(&self) -> Box<[u32]> {
+        let mut previous = vec![NO_PARENT; self.len as usize].into_boxed_slice();
+        let mut open: Vec<(u32, u32)> = Vec::new();
+        let mut place = 0;
+        for nodes in &self.boxes {
+            for record in nodes.iter() {
+                let parent = record.parent;
+                while open
+                    .last()
+                    .is_some_and(|&(open_node, _)| open_node > parent)
+                {
+                    open.pop();
+                }
+                match open.last_mut() {
+                    Some((open_node, last)) if *open_node == parent => {
+                        previous[place as usize] = *last;
+                        *last = place;
+                    }
+                    _ if parent != NO_PARENT => open.push((parent, place)),
+                    _ => {}
+                }
+                place += 1;
+            }
+        }
+        previous
     }
 
     /// Where a walk along siblings from a node ends, among the nodes of its
@@ -1013,18 +1080,20 @@ pub(crate) fn sibling_tail_arm<const K: usize>(registry: &Registry, key: u32, in
     index1_or_0(registry.tree(key).sibling_tail::<K>(place_of(index1)))
 }
 
-/// A step along siblings from the node `head`, in the walk that ends at
-/// `tail` (see [`sibling_tail_arm`]): the next `head`, 0 at the end.
+/// A step along siblings from the node `head`, in the walk that ends at the
+/// low word of `tail_steps` (see [`sibling_tail_arm`]), and took as many steps
+/// as its high word says: the next `head`, 0 at the end.
 #[cold]
 #[inline(never)]
 pub(crate) fn siblings_step_arm<const K: usize>(
     registry: &Registry,
     key: u32,
     head: u32,
-    tail: u32,
+    tail_steps: u64,
 ) -> u32 {
     let tree = registry.tree(key);
     let place = place_of(head);
+    let tail = tail_steps as u32;
     if K == NEXT {
         let next = index1_of(tree.record(place).end() + 1);
         if next <= tail {
@@ -1035,8 +1104,16 @@ pub(crate) fn siblings_step_arm<const K: usize>(
     } else if head == tail {
         0
     } else {
-        index1_or_0(tree.previous_sibling(place))
+        index1_or_0(tree.previous_in_walk(place, (tail_steps >> 32) as u32))
     }
+}
+
+/// The previous sibling of a node in a walk back that took `steps` steps, as a
+/// position plus one, 0 for none.
+#[cold]
+#[inline(never)]
+pub(crate) fn previous_in_walk_arm(registry: &Registry, key: u32, index1: u32, steps: u32) -> u32 {
+    index1_or_0(registry.tree(key).previous_in_walk(place_of(index1), steps))
 }
 
 /// The first node after a node and its descendants, without namespace and
@@ -1465,6 +1542,7 @@ mod tests {
             texts: Buffer::new(),
             values: Buffer::new(),
             ids: None,
+            previous: OnceLock::new(),
         }
     }
 

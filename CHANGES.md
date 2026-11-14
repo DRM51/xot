@@ -195,6 +195,11 @@
   same walk through a mutable tree. `Xot::string_value`, `Xot::clone_node` and
   the serializers read a compact tree that way by themselves.
 
+  A walk back along siblings builds an array of previous siblings after 64
+  steps, 4 bytes for each node of the tree, which stays until the tree goes. A
+  single read never does: `Xot::previous_sibling` and `Xot::last_child` take as
+  many steps as the tree is deep there.
+
 - `NodeView` and `Xot::view`: a read of the value of a node by value (see
   the breaking changes). `NodeView::value_type` gives its `ValueType`, and
   `NodeView::to_value` an owned `Value` with what it holds.

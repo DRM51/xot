@@ -1008,3 +1008,120 @@ fn a_string_value_with_text_that_moved_to_a_larger_chunk() {
     let reader = xot.compact_reader(copy).unwrap();
     assert_eq!(reader.string_value(0), xot.string_value(parsed));
 }
+
+/// A document with `count` items under its element, each a little deep.
+fn items_document(count: usize) -> String {
+    let mut doc = String::from("<a x=\"1\" xmlns:p=\"urn:example:p\">");
+    for i in 0..count {
+        doc.push_str(&format!("<item n=\"{i}\"><f0><row>{i}</row></f0></item> "));
+    }
+    doc.push_str("</a>");
+    doc
+}
+
+#[test]
+fn single_reads_never_make_the_array_of_previous_siblings() {
+    let doc = items_document(300);
+    let mut xot = Xot::new();
+    let copy = xot.parse_compact(&doc).unwrap();
+    let reader = xot.compact_reader(copy).unwrap();
+    for place in 0..reader.node_count() {
+        let node = reader.node(place);
+        xot.previous_sibling(node);
+        xot.last_child(node);
+        xot.next_sibling(node);
+        reader.previous_sibling(place);
+        reader.last_child(place);
+        reader.next_sibling(place);
+        // the sibling probes of a walk that stops soon
+        xot.preceding_siblings(node).nth(3);
+        reader.preceding_siblings(place).nth(3);
+        xot.reverse_children(node).nth(3);
+        reader.reverse_children(place).nth(3);
+    }
+    assert!(!reader.has_previous_sibling_array());
+}
+
+#[test]
+fn a_long_walk_back_makes_the_array_once_and_reads_the_same() {
+    let doc = items_document(300);
+    let walks: [fn(&Xot, Node) -> Vec<u32>; 4] = [
+        |xot, a| {
+            let reader = xot.compact_reader(a).unwrap();
+            let last = xot.last_child(a).unwrap();
+            reader
+                .preceding_siblings(reader.place(last).unwrap())
+                .collect()
+        },
+        |xot, a| {
+            let reader = xot.compact_reader(a).unwrap();
+            reader.reverse_children(reader.place(a).unwrap()).collect()
+        },
+        |xot, a| {
+            let reader = xot.compact_reader(a).unwrap();
+            xot.preceding_siblings(xot.last_child(a).unwrap())
+                .map(|node| reader.place(node).unwrap())
+                .collect()
+        },
+        |xot, a| {
+            let reader = xot.compact_reader(a).unwrap();
+            xot.reverse_children(a)
+                .map(|node| reader.place(node).unwrap())
+                .collect()
+        },
+    ];
+    for walk in walks {
+        let mut xot = Xot::new();
+        let copy = xot.parse_compact(&doc).unwrap();
+        let a = xot.first_child(copy).unwrap();
+        let before = walk(&xot, a);
+        assert_eq!(before.len(), 600);
+        let reader = xot.compact_reader(copy).unwrap();
+        assert!(reader.has_previous_sibling_array());
+        // with the array in place the walks and the single reads are the same
+        assert_eq!(walk(&xot, a), before);
+        let tree = xot.arena.compact().tree(copy.get().generation());
+        for place in 0..reader.node_count() {
+            assert_eq!(
+                tree.previous_in_walk(place, 1000),
+                tree.previous_sibling(place)
+            );
+        }
+        for &place in &before {
+            let node = reader.node(place);
+            assert_eq!(
+                xot.previous_sibling(node)
+                    .map(|node| reader.place(node).unwrap()),
+                reader.previous_sibling(place)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_walk_of_exactly_the_steps_before_the_array_does_not_make_it() {
+    let mut xot = Xot::new();
+    let copy = xot.parse_compact(&items_document(200)).unwrap();
+    let reader = xot.compact_reader(copy).unwrap();
+    let a = reader.first_child(0).unwrap();
+    let last = reader.last_child(a).unwrap();
+    assert_eq!(reader.preceding_siblings(last).take(64).count(), 64);
+    assert!(!reader.has_previous_sibling_array());
+    assert_eq!(reader.preceding_siblings(last).take(65).count(), 65);
+    assert!(reader.has_previous_sibling_array());
+}
+
+#[test]
+fn the_array_is_shared_between_threads() {
+    let mut xot = Xot::new();
+    let copy = xot.parse_compact(&items_document(300)).unwrap();
+    let a = xot.first_child(copy).unwrap();
+    let xot = &xot;
+    let counts: Vec<usize> = std::thread::scope(|scope| {
+        let walks: Vec<_> = (0..4)
+            .map(|_| scope.spawn(move || xot.reverse_children(a).count()))
+            .collect();
+        walks.into_iter().map(|walk| walk.join().unwrap()).collect()
+    });
+    assert_eq!(counts, [600; 4]);
+}

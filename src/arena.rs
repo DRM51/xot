@@ -1068,6 +1068,17 @@ impl<T> Arena<T> {
         }
     }
 
+    /// The previous sibling of a node of a compact tree, in a walk back that
+    /// took `steps` steps.
+    #[inline(always)]
+    pub(crate) fn compact_previous_in_walk(&self, node_id: NodeId, steps: u32) -> Option<NodeId> {
+        let key = node_id.generation;
+        node_or_none(
+            compact::previous_in_walk_arm(&self.compact, key, node_id.index1.get(), steps),
+            key,
+        )
+    }
+
     /// Whether a node of a compact tree is neither a namespace nor an
     /// attribute node.
     #[inline(always)]
@@ -2427,7 +2438,7 @@ impl<T> Arena<T> {
         let key = node_id.generation;
         Link::compact(
             compact::sibling_tail_arm::<STEP>(&self.compact, key, node_id.index1.get()),
-            key,
+            0,
         )
     }
 }
@@ -2575,11 +2586,14 @@ impl<'a, T, const STEP: usize> Siblings<'a, T, STEP> {
         let index1 = NonZeroU32::new(self.head.index1)?;
         let Some(slot) = self.cursor.try_slot(index1.get()) else {
             let key = self.head.key();
+            // in a compact tree, the generation of the tail counts the steps
+            let steps = self.tail.key().wrapping_add(1);
+            self.tail.generation = Some(steps);
             self.head.index1 = compact::siblings_step_arm::<STEP>(
                 self.cursor.compact,
                 key,
                 index1.get(),
-                self.tail.index1,
+                self.tail.index1 as u64 | (steps as u64) << 32,
             );
             return Some((NodeId::of_tree(index1, key), None));
         };

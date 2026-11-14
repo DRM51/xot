@@ -137,6 +137,7 @@ impl CompactSink {
             texts,
             values,
             ids,
+            previous: Default::default(),
         }
     }
 }

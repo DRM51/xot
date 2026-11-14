@@ -661,17 +661,30 @@ impl Xot {
         // and attribute nodes before the children (the children iterator of
         // the arena is not double-ended; see `Arena::children`).
         let mut next = self.arena.last_child(node.get());
+        // the steps through a compact tree: they tell a long walk back
+        let mut steps = 0;
         std::iter::from_fn(move || {
             let current = next?;
             let normal = match self.arena.try_get(current) {
-                Some(value) => value.is_normal(),
-                None => self.arena.compact_is_normal(current),
+                Some(value) => {
+                    if value.is_normal() {
+                        next = self.arena.previous_sibling(current);
+                    }
+                    value.is_normal()
+                }
+                None => {
+                    let normal = self.arena.compact_is_normal(current);
+                    if normal {
+                        steps += 1;
+                        next = self.arena.compact_previous_in_walk(current, steps);
+                    }
+                    normal
+                }
             };
             if !normal {
                 next = None;
                 return None;
             }
-            next = self.arena.previous_sibling(current);
             Some(Node::new(current))
         })
     }
