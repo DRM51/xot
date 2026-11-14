@@ -988,7 +988,14 @@
 - `ParsedTree` takes 12 bytes instead of 8: it also holds the key of a
   compact tree, so that `Xot::parsed_tree` gives the tree of a node of a
   compact tree too, with `ParsedTree::index` and `ParsedTree::node` as its
-  places in document order.
+  places in document order and `ParsedTree::root` its document node. A
+  compact tree is kept for as long as it is there, whatever the slots;
+  `Xot::parsed_tree` of a node of a removed compact tree panics instead of
+  giving `None`. The order of `ParsedTree` no longer follows the order of the
+  parses for compact trees: they sort after the trees of mutable parses, by
+  their number of nodes and then by a key that a slot of the registry gives
+  again after a removal. The trees of mutable parses keep the order of their
+  parses.
 
 - A handle (`Node`) of a node of a compact tree prints and hashes
   differently from that of a node of a mutable tree. Its position is 2^31 + 1

@@ -1944,6 +1944,8 @@ impl Xot {
 /// - After that, [`Xot::is_removed`] of a handle of the tree is true and any
 ///   other read of it panics, by name.
 ///   A removal does not add to [`Xot::dropped_parsed_trees`].
+/// - [`Xot::parsed_tree`] gives every node of a compact tree its tree, as long
+///   as the tree is there.
 /// - A read through a `Xot` costs a little more than in a mutable tree, as it
 ///   makes one call more; a few take as many steps as the tree is deep there,
 ///   such as [`Xot::previous_sibling`] and [`Xot::last_child`]. Walks over many

@@ -607,6 +607,25 @@ fn two_compact_trees_of_one_size_are_told_apart() {
 }
 
 #[test]
+fn parsed_trees_order_mutable_parses_as_parsed_and_compact_trees_after() {
+    let mut xot = Xot::new();
+    let first = xot.parse("<a><b/><c/></a>").unwrap();
+    let second = xot.parse("<a/>").unwrap();
+    let big = xot.parse_compact("<a><b/><c/><d/></a>").unwrap();
+    let small = xot.parse_compact("<a/>").unwrap();
+    let [first, second, big, small] =
+        [first, second, big, small].map(|root| xot.parsed_tree(root).unwrap());
+    assert!(first < second);
+    assert!(second < small);
+    // compact trees order by their size, not by when they were parsed
+    assert!(small < big);
+    // a compact tree is always kept, so its tree stays the same
+    let third = xot.parse("<a/>").unwrap();
+    assert!(xot.parsed_tree(third).unwrap() > second);
+    assert_eq!(xot.parsed_tree(big.root()), Some(big));
+}
+
+#[test]
 fn a_mutable_handle_stays_out_of_the_compact_branch() {
     let mut xot = Xot::new();
     let root = xot.parse("<a/>").unwrap();

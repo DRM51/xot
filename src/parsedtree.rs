@@ -23,8 +23,18 @@ use crate::xotdata::{Node, Xot};
 /// after the tree changes, but then [`Xot::parsed_tree`] no longer gives the
 /// tree, which tells that its order may be another one now.
 ///
-/// Two values are equal when they describe the same tree. They are ordered as
-/// the trees were parsed.
+/// A [compact tree](crate::ParseOptions#compact-trees) is always kept, as it
+/// cannot change: its nodes are in document order wherever they are, and
+/// [`Xot::parsed_tree`] gives its tree for each of them for as long as the
+/// tree is there. Its root is its document node.
+///
+/// Two values are equal when they describe the same tree. They are ordered,
+/// so that a `ParsedTree` can be the key of a sorted map, but the order tells
+/// little: the trees a `Xot` keeps of parses into mutable trees are ordered as
+/// they were parsed, while compact trees come after them, among themselves by
+/// their number of nodes and then by a key that the `Xot` may give again
+/// after a compact tree is removed, which says nothing about when they were
+/// parsed. Do not derive an order of documents from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ParsedTree {
     /// The position plus one of the slot of the document node.
@@ -137,7 +147,15 @@ impl Xot {
     /// tree that was dropped once is never kept again.
     ///
     /// This is `Some` only for the nodes of a kept tree, namespace and
-    /// attribute nodes included, and never for a node removed since.
+    /// attribute nodes included, and never for a node of a mutable tree
+    /// removed since.
+    ///
+    /// The nodes of a [compact tree](crate::ParseOptions#compact-trees) are in
+    /// no slots: what is said above of slots does not apply to them. Each node
+    /// of a compact tree gives its tree for as long as the tree is there, and
+    /// its parse keeps no other tree from being kept. For a node of a removed
+    /// compact tree this panics with the message "a node of a removed compact
+    /// tree", as every read of it does, instead of giving `None`.
     ///
     /// ```rust
     /// use xot::Xot;
@@ -165,6 +183,15 @@ impl Xot {
     /// xot.append(a, c).unwrap();
     /// assert_eq!(xot.parsed_tree(doc), None);
     /// assert_eq!(xot.dropped_parsed_trees(), &[tree]);
+    ///
+    /// // a compact tree is always kept
+    /// let compact = xot.parse_compact(r#"<a x="1"><b/>text</a>"#).unwrap();
+    /// let tree = xot.parsed_tree(compact).unwrap();
+    /// assert_eq!(tree.root(), compact);
+    /// for (i, node) in xot.all_descendants(compact).enumerate() {
+    ///     assert_eq!(xot.parsed_tree(node), Some(tree));
+    ///     assert_eq!(tree.index(node), Some(i));
+    /// }
     /// ```
     #[inline]
     pub fn parsed_tree(&self, node: Node) -> Option<ParsedTree> {
