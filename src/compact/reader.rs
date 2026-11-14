@@ -401,7 +401,9 @@ impl<'a> CompactReader<'a> {
     }
 
     /// Whether a walk back along siblings has made the array of previous
-    /// siblings of this tree.
+    /// siblings of this tree, which takes 4 bytes for each node of the tree
+    /// until the tree goes (see [`CompactReader`]). It tells what a tree
+    /// costs in memory; no read needs it.
     #[inline]
     pub fn has_previous_sibling_array(self) -> bool {
         self.tree.previous.get().is_some()

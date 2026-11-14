@@ -189,7 +189,9 @@
 
   A compact tree has at most 2^29 nodes, and a `Xot` holds at most 2^20 live
   compact trees and about 2^32 over its life. A document beyond these parses
-  into a mutable tree, and `Xot::compact_stats` counts how often.
+  into a mutable tree, and `Xot::compact_stats` counts how often, in a new
+  `CompactStats` with the live compact trees, the slots of the registry and
+  these fallbacks.
 
 - `Xot::compact_reader` gives a `CompactReader`, whose reads of a compact tree
   go straight to its nodes, with one lookup of the tree: kind and name tests,
@@ -207,6 +209,8 @@
   steps, 4 bytes for each node of the tree, which stays until the tree goes. A
   single read never does: `Xot::previous_sibling` and `Xot::last_child` take as
   many steps as the tree is deep there.
+  `CompactReader::has_previous_sibling_array` tells whether a tree has the
+  array, so that a program can tell the memory it takes.
 
 - `NodeView` and `Xot::view`: a read of the value of a node by value (see
   the breaking changes). `NodeView::value_type` gives its `ValueType`, and
