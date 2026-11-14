@@ -366,10 +366,12 @@ impl CompactTree {
         &self.boxes[(place >> BOX_BITS) as usize][(place & BOX_MASK) as usize]
     }
 
-    /// The [`ParsedTree`] of this tree, with `key`.
+    /// The position plus one of the last node of this tree: with the key,
+    /// all that its [`ParsedTree`] needs, as every compact tree starts at
+    /// [`FIRST_INDEX1`].
     #[inline(always)]
-    fn parsed_tree(&self, key: u32) -> ParsedTree {
-        ParsedTree::compact(index1_of(0), index1_of(self.len - 1), key)
+    fn last_index1(&self) -> u32 {
+        index1_of(self.len - 1)
     }
 }
 
@@ -948,11 +950,17 @@ impl CompactTree {
 // handle, which holds exactly for a node of a compact tree, it calls one of
 // these. Each is out of line and cold, and takes the registry, the key of the
 // tree and at most two positions, by value, with the direction or the subset
-// as a const parameter; each gives at most two words back. So the read of a
-// slot keeps its shape: the check of the chunk table it makes anyway leads
-// here instead of to its panic. An arm never takes a reference to an iterator
-// or to a part of one: that would keep the state of the walk in memory on the
-// steps through slots too.
+// as a const parameter; each gives at most two words back, in registers. So
+// the read of a slot keeps its shape: the check of the chunk table it makes
+// anyway leads here instead of to its panic. An arm never takes a reference
+// to an iterator or to a part of one: that would keep the state of the walk
+// in memory on the steps through slots too.
+//
+// Three arms give more, as what they read does not fit in two words: a name
+// and a string (`attribute_arm`, `processing_instruction_arm`) and a whole
+// node by value (`view_arm`). The ABI returns their results through memory, in
+// a place the caller sets aside for the arm, from which the read copies or
+// converts what it gives; the read of a node with a slot never shares it.
 
 /// The panic of a read of a node whose tree was removed.
 #[cold]
@@ -1259,11 +1267,21 @@ pub(crate) fn xml_id_arm(registry: &Registry, document: NodeId, id: &str) -> Opt
     tree.xml_id(id).map(|place| handle(place, key))
 }
 
-/// The tree of a node, for [`Xot::parsed_tree`](crate::Xot::parsed_tree).
+/// The tree of a node, for [`Xot::parsed_tree`](crate::Xot::parsed_tree):
+/// the position plus one of its last node, which [`parsed_tree_of`] makes the
+/// [`ParsedTree`] from. A `ParsedTree` takes three words, which would come
+/// back through memory.
 #[cold]
 #[inline(never)]
-pub(crate) fn parsed_tree_arm(registry: &Registry, key: u32) -> ParsedTree {
-    registry.tree(key).parsed_tree(key)
+pub(crate) fn parsed_tree_arm(registry: &Registry, key: u32) -> u32 {
+    registry.tree(key).last_index1()
+}
+
+/// The [`ParsedTree`] of the compact tree with `key`, whose last node is at
+/// the position plus one `last`, as [`parsed_tree_arm`] gives it.
+#[inline(always)]
+pub(crate) fn parsed_tree_of(last: u32, key: u32) -> ParsedTree {
+    ParsedTree::compact(FIRST_INDEX1, last, key)
 }
 
 /// What [`view_arm`] gives: a node by value, in a type of its own. The read
@@ -1345,17 +1363,28 @@ pub(crate) fn node_name_arm(arena: &XmlArena, node_id: NodeId) -> Option<NameId>
     .then_some(NameId(record.a))
 }
 
-/// A namespace node.
+/// A namespace node: its prefix and its namespace in one word, which
+/// [`namespace_of`] takes apart. An `Option<Namespace>` takes three words,
+/// which would come back through memory.
 #[cold]
 #[inline(never)]
-pub(crate) fn namespace_arm(arena: &XmlArena, node_id: NodeId) -> Option<Namespace> {
+pub(crate) fn namespace_arm(arena: &XmlArena, node_id: NodeId) -> Option<u64> {
     let (registry, key, index1) = arena.compact_node(node_id);
     match registry.tree(key).view(place_of(index1)) {
-        NodeView::Namespace(prefix_id, namespace_id) => Some(Namespace {
-            prefix_id,
-            namespace_id,
-        }),
+        NodeView::Namespace(prefix_id, namespace_id) => Some(pack(
+            PrefixId::from_id(prefix_id) as u32,
+            NamespaceId::from_id(namespace_id) as u32,
+        )),
         _ => None,
+    }
+}
+
+/// The namespace node that [`namespace_arm`] gives.
+#[inline(always)]
+pub(crate) fn namespace_of(packed: u64) -> Namespace {
+    Namespace {
+        prefix_id: PrefixId::to_id(packed as u32 as usize),
+        namespace_id: NamespaceId::to_id((packed >> 32) as usize),
     }
 }
 

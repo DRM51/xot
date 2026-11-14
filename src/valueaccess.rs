@@ -541,7 +541,7 @@ impl Xot {
         match self.arena.try_live(node_id) {
             Some(Value::Namespace(namespace)) => Some(*namespace),
             Some(_) => None,
-            None => compact::namespace_arm(&self.arena, node_id),
+            None => compact::namespace_arm(&self.arena, node_id).map(compact::namespace_of),
         }
     }
 

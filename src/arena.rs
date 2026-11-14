@@ -733,7 +733,9 @@ impl<T> Arena<T> {
         let index1 = node_id.index1.get();
         if node_id.generation != 0 || !self.touches(index1) {
             if is_compact_index1(index1) {
-                return Some(compact::parsed_tree_arm(&self.compact, node_id.generation));
+                let key = node_id.generation;
+                let last = compact::parsed_tree_arm(&self.compact, key);
+                return Some(compact::parsed_tree_of(last, key));
             }
             return None;
         }
