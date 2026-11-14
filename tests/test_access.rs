@@ -411,3 +411,103 @@ fn test_document_element_for_fragment_without_elements() {
         Err(xot::Error::NoElementAtTopLevel)
     ));
 }
+
+#[test]
+fn test_namespace_and_attribute_walks() {
+    let mut xot = Xot::new();
+    let docs = [
+        r#"<doc/>"#,
+        r#"<doc>text<a/></doc>"#,
+        r#"<doc xmlns:p="urn:example:p"><a/></doc>"#,
+        r#"<doc x="1" y="2"><a/></doc>"#,
+        r#"<doc xmlns:p="urn:example:p" xmlns:q="urn:example:q" p:x="1" y="2">t<a z="3"/></doc>"#,
+    ];
+    for xml in docs {
+        let parsed = xot.parse(xml).unwrap();
+        let compact = xot.parse_compact(xml).unwrap();
+        for root in [parsed, compact] {
+            let doc = xot.document_element(root).unwrap();
+            let namespaces: Vec<_> = xot.namespaces(doc).iter().collect();
+            let attributes: Vec<_> = xot
+                .attributes(doc)
+                .iter()
+                .map(|(name, value)| (name, value.to_string()))
+                .collect();
+            // each walk gives the nodes of its kind among all the children
+            let all: Vec<Node> = xot
+                .all_descendants(doc)
+                .filter(|&node| xot.parent(node) == Some(doc))
+                .collect();
+            let namespace_nodes: Vec<Node> = all
+                .iter()
+                .copied()
+                .filter(|&node| xot.is_namespace_node(node))
+                .collect();
+            let attribute_nodes: Vec<Node> = all
+                .iter()
+                .copied()
+                .filter(|&node| xot.is_attribute_node(node))
+                .collect();
+            assert_eq!(
+                xot.namespaces(doc).nodes().collect::<Vec<_>>(),
+                namespace_nodes
+            );
+            assert_eq!(
+                xot.attributes(doc).nodes().collect::<Vec<_>>(),
+                attribute_nodes
+            );
+            assert_eq!(
+                xot.attribute_nodes(doc).collect::<Vec<_>>(),
+                attribute_nodes
+            );
+            assert_eq!(namespaces.len(), namespace_nodes.len(), "{xml}");
+            assert_eq!(attributes.len(), attribute_nodes.len(), "{xml}");
+            for (node, (prefix, namespace)) in namespace_nodes.iter().zip(&namespaces) {
+                let n = xot.namespace_node(*node).unwrap();
+                assert_eq!((n.prefix(), n.namespace()), (*prefix, *namespace));
+            }
+            for (node, (name, value)) in attribute_nodes.iter().zip(&attributes) {
+                let a = xot.attribute_node(*node).unwrap();
+                assert_eq!((a.name(), a.value()), (*name, value.as_str()));
+            }
+            // no element child is an attribute of its parent
+            for child in xot.children(doc) {
+                assert!(xot
+                    .attribute_nodes(child)
+                    .all(|a| xot.parent(a) == Some(child)));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_namespace_and_attribute_walks_after_changes() {
+    let mut xot = Xot::new();
+    let root = xot.parse(r#"<doc x="1"><a/></doc>"#).unwrap();
+    let doc = xot.document_element(root).unwrap();
+    let x = xot.name("x").unwrap();
+    let y = xot.add_name("y");
+    let p = xot.add_prefix("p");
+    let q = xot.add_prefix("q");
+    let ns = xot.add_namespace("urn:example:p");
+    // a namespace node goes before the attribute nodes
+    xot.namespaces_mut(doc).insert(p, ns);
+    xot.attributes_mut(doc).insert(y, "2".to_string());
+    xot.namespaces_mut(doc).insert(q, ns);
+    assert_eq!(xot.namespaces(doc).keys().collect::<Vec<_>>(), vec![p, q]);
+    assert_eq!(
+        xot.attributes(doc).iter().collect::<Vec<_>>(),
+        vec![(x, "1"), (y, "2")]
+    );
+    assert_eq!(xot.attribute_nodes(doc).count(), 2);
+    xot.namespaces_mut(doc).remove(p);
+    xot.namespaces_mut(doc).remove(q);
+    assert_eq!(xot.namespaces(doc).iter().count(), 0);
+    assert_eq!(xot.attributes(doc).keys().collect::<Vec<_>>(), vec![x, y]);
+    xot.attributes_mut(doc).remove(x);
+    xot.attributes_mut(doc).remove(y);
+    assert_eq!(xot.attributes(doc).iter().count(), 0);
+    assert_eq!(xot.attribute_nodes(doc).count(), 0);
+    // the children are still there
+    assert_eq!(xot.children(doc).count(), 1);
+}

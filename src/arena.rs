@@ -319,7 +319,7 @@ pub(crate) fn keeps<T>(node_id: NodeId, data: Option<&T>, keep: impl FnOnce(&T) 
 /// The panic of [`live`], for an item of a walk.
 #[cold]
 #[inline(never)]
-fn freed_item() -> ! {
+pub(crate) fn freed_item() -> ! {
     unreachable!("Try to access a freed node")
 }
 

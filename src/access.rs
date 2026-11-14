@@ -10,6 +10,70 @@ use crate::xmlvalue::{NodeView, Value, ValueCategory, ValueType};
 use crate::xotdata::{Node, Xot};
 use crate::{NameId, NamespaceId, PrefixId, Prefixes};
 
+/// [`LeadingChildren`] has given no node yet.
+const LEADING_BEFORE: u8 = 0;
+/// [`LeadingChildren`] has given a node.
+const LEADING_IN: u8 = 1;
+/// [`LeadingChildren`] has ended.
+const LEADING_DONE: u8 = 2;
+
+/// The namespace nodes (`NAMESPACES`) or the attribute nodes at the start of
+/// the children of a node, each with its value if it has one: the namespace
+/// nodes come first, then the attribute nodes, then the other children. A
+/// walk through the children of a node of a compact tree gives only the nodes
+/// that belong in this walk, without values.
+///
+/// One loop in `next` skips the namespace nodes before the attribute nodes and
+/// ends at the first other child, so that a walk made part of its caller keeps
+/// its state in registers: no call per walk with the walk in memory, as
+/// `skip_while` makes.
+struct LeadingChildren<I, const NAMESPACES: bool> {
+    children: I,
+    state: u8,
+}
+
+impl<'a, I, const NAMESPACES: bool> Iterator for LeadingChildren<I, NAMESPACES>
+where
+    I: Iterator<Item = (NodeId, Option<&'a Value>)>,
+{
+    type Item = (Node, Option<&'a Value>);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.state == LEADING_DONE {
+            return None;
+        }
+        loop {
+            let (node_id, value) = self.children.next()?;
+            let Some(data) = value else {
+                // a node of a compact tree, or a removed node, which panics
+                // as `arena::keeps` does
+                if !node_id.is_compact() {
+                    arena::freed_item();
+                }
+                self.state = LEADING_IN;
+                return Some((Node::new(node_id), None));
+            };
+            let category = data.value_category();
+            let wanted = if NAMESPACES {
+                ValueCategory::Namespace
+            } else {
+                ValueCategory::Attribute
+            };
+            if category == wanted {
+                self.state = LEADING_IN;
+                return Some((Node::new(node_id), value));
+            }
+            // the namespace nodes before the first attribute node
+            if !NAMESPACES && category == ValueCategory::Namespace && self.state == LEADING_BEFORE {
+                continue;
+            }
+            self.state = LEADING_DONE;
+            return None;
+        }
+    }
+}
+
 /// Traversal axis.
 ///
 /// This can be used with `[Xot::Axis]` to traverse the tree in different ways.
@@ -350,14 +414,10 @@ impl Xot {
         &self,
         node: Node,
     ) -> impl Iterator<Item = (Node, Option<&Value>)> + '_ {
-        self.arena
-            .children_data::<SUBSET_NAMESPACES>(node.get())
-            .take_while(|&(node_id, value)| {
-                arena::keeps(node_id, value, |value| {
-                    value.value_category() == ValueCategory::Namespace
-                })
-            })
-            .map(|(node_id, value)| (Node::new(node_id), value))
+        LeadingChildren::<_, true> {
+            children: self.arena.children_data::<SUBSET_NAMESPACES>(node.get()),
+            state: LEADING_BEFORE,
+        }
     }
 
     /// The attribute nodes after the namespace nodes at the start of the
@@ -368,19 +428,10 @@ impl Xot {
         &self,
         node: Node,
     ) -> impl Iterator<Item = (Node, Option<&Value>)> + '_ {
-        self.arena
-            .children_data::<SUBSET_ATTRIBUTES>(node.get())
-            .skip_while(|&(node_id, value)| {
-                !arena::keeps(node_id, value, |value| {
-                    value.value_category() != ValueCategory::Namespace
-                })
-            })
-            .take_while(|&(node_id, value)| {
-                arena::keeps(node_id, value, |value| {
-                    value.value_category() == ValueCategory::Attribute
-                })
-            })
-            .map(|(node_id, value)| (Node::new(node_id), value))
+        LeadingChildren::<_, false> {
+            children: self.arena.children_data::<SUBSET_ATTRIBUTES>(node.get()),
+            state: LEADING_BEFORE,
+        }
     }
 
     /// The children with their values, namespace and attribute nodes
