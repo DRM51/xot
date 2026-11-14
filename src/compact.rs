@@ -1520,6 +1520,8 @@ pub(crate) fn node_or_none(index1: u32, key: u32) -> Option<NodeId> {
 }
 
 #[cfg(test)]
+mod diff_tests;
+#[cfg(test)]
 mod parse_tests;
 #[cfg(test)]
 mod read_tests;
