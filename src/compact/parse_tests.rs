@@ -635,3 +635,14 @@ fn a_compact_tree_takes_no_slots_in_the_table_sizes() {
         before.arena_slots + xot.all_descendants(copy).count()
     );
 }
+
+#[test]
+fn a_handle_of_a_compact_tree_prints_its_place_past_2_to_the_31() {
+    let mut xot = Xot::new();
+    let document = xot.parse_compact("<record/>").unwrap();
+    let text = format!("{document:?}");
+    assert!(
+        text.starts_with("Node(NodeId { index1: 2147483649, generation: "),
+        "{text}"
+    );
+}

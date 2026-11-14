@@ -195,6 +195,11 @@
   same walk through a mutable tree. `Xot::string_value`, `Xot::clone_node` and
   the serializers read a compact tree that way by themselves.
 
+  The walks of `CompactReader` give places (`u32`) and are the iterators of
+  the new module `compact_reader`: `Children`, `Descendants`,
+  `ElementsNamed`, `Ancestors`, `FollowingSiblings` and `PrecedingSiblings`.
+  Each is `Clone` and `Debug`.
+
   A walk back along siblings builds an array of previous siblings after 64
   steps, 4 bytes for each node of the tree, which stays until the tree goes. A
   single read never does: `Xot::previous_sibling` and `Xot::last_child` take as
@@ -977,8 +982,41 @@
   keeps also drops the trees parsed after it, so that the kept trees stay
   side by side in storage.
 
-- `Xot::dropped_parsed_trees` grows by one entry of 8 bytes for each
+- `Xot::dropped_parsed_trees` grows by one entry of 12 bytes for each
   dropped tree.
+
+- `ParsedTree` takes 12 bytes instead of 8: it also holds the key of a
+  compact tree, so that `Xot::parsed_tree` gives the tree of a node of a
+  compact tree too, with `ParsedTree::index` and `ParsedTree::node` as its
+  places in document order.
+
+- A handle (`Node`) of a node of a compact tree prints and hashes
+  differently from that of a node of a mutable tree. Its position is 2^31 + 1
+  plus the place of the node in its tree, and its generation is the key of
+  the tree, which all the nodes of the tree share: the document node of a
+  compact tree prints as `Node(NodeId { index1: 2147483649, generation: .. })`.
+  The nodes at the same place in two compact trees have the same position
+  and differ only by generation. Code that orders or groups nodes by their
+  hash or debug text sees another order for them.
+
+- The reads of a mutable tree run a few more instructions, as each read that
+  can meet a node of a compact tree tells it apart: the reads of a value
+  (`Xot::view`, `Xot::value_type`, `Xot::text_str`, `Xot::element`,
+  `Xot::node_name`, `Xot::string_value` and the others), the navigation and
+  the single-key reads of the attribute and namespace maps. A node without a
+  live slot (a node of a compact tree, or a removed node) takes one
+  out-of-line call; a node of a mutable tree takes a test and a branch. In an
+  XSLT engine on top of Xot, with mutable trees only (release, two runs of
+  21 interleaved rounds against the same program before compact trees),
+  transforms of a generated document with 100,000 entries run 1.013 times
+  the instructions to make a new result tree from it, 1.012 for a mapping,
+  1.019 for a copy template by template, 1.018 for a deep copy, 1.009 for a
+  count, and 1.015 for a lookup by key in a document with 5,000 entries;
+  making 80,000 elements in several namespaces 1.006; transforms of numbers
+  and strings without nodes 1.000, and a walk back along siblings 0.997. Their time (cycles)
+  read 0.99 to 1.05 (the copy by templates 1.04 to 1.05, the mapping 1.03 to
+  1.05), where a second copy of the program before read 0.98 to 1.02 on the
+  same transforms.
 
 ## [0.31.2] - 2025-04-09
 
