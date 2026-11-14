@@ -196,9 +196,10 @@
 - `Xot::compact_reader` gives a `CompactReader`, whose reads of a compact tree
   go straight to its nodes, with one lookup of the tree: kind and name tests,
   the string value as one slice where it can be, and walks without an
-  allocation. A walk through it takes a third to two thirds of the time of the
-  same walk through a mutable tree. `Xot::string_value`, `Xot::clone_node` and
-  the serializers read a compact tree that way by themselves.
+  allocation. A walk through it is faster than the same walk through a `Xot`,
+  over the compact tree or over a mutable tree of the same document; how much
+  faster depends on the walk. `Xot::string_value`, `Xot::clone_node` and the
+  serializers read a compact tree that way by themselves.
 
   The walks of `CompactReader` give places (`u32`) and are the iterators of
   the new module `compact_reader`: `Children`, `Descendants`,

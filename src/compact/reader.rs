@@ -16,9 +16,10 @@ use crate::NameId;
 ///
 /// Every read of a [`Xot`] works for a node of a compact tree, but each goes
 /// through one out-of-line call, to read a record that the call has to find
-/// first. This view finds the tree once, and its reads are inline: a walk over
-/// a large document through it is several times faster than the same walk
-/// through a [`Xot`], and also faster than a walk through a mutable tree.
+/// first. This view finds the tree once, and its reads are inline: a walk
+/// through it is faster than the same walk through a [`Xot`], over this tree
+/// or over a mutable tree of the same document. How much faster depends on
+/// the walk.
 ///
 /// You get it from [`Xot::compact_reader`]. It names a node by its *place*:
 /// its number in the document order of the tree, 0 for the document node, the
