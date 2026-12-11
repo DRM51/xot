@@ -904,6 +904,16 @@
   0.961. The table (8 KiB) is made only once a parse has looked up 8
   names, so parsing a document or fragment with fewer names costs no more
   than before.
+- The parser checks a start tag for duplicate attributes and duplicate
+  namespace declarations in time that grows with the number of them, not
+  with its square: past 16 in one start tag, the checks look each one up in
+  an ordered set instead of comparing it with all those before it. An
+  element with 100,000 attributes took minutes to parse, and now parses in
+  well under a second. The namespace of a prefix is found in constant time
+  instead of by a scan of the declarations in scope, so that a document
+  with many declarations that are used deep inside it parses in linear
+  time. The errors and their spans are unchanged, and a parse makes no
+  more hash states than before.
 
 ### Other changes
 
