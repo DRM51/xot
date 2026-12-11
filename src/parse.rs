@@ -377,28 +377,36 @@ struct DocumentBuilder<'a, S: TreeSink, W: TextFilter = KeepText> {
     /// kept from one start tag to the next, so that it does not take memory
     /// again for each element.
     attributes: Vec<AttributeBuilder<'a>>,
+    /// For each of `attributes`, its `name_key`, from the second attribute
+    /// of a start tag on and while there are fewer than `NAME_SCAN_MAX`: the
+    /// check for a duplicate prefix and local name compares two strings only
+    /// where the keys are equal. Kept in the same way.
+    attribute_keys: Vec<u64>,
     /// The ids and the spans of the name and of the value of the attributes
     /// of the element opened last, kept in the same way.
     attribute_spans: AttributeSpans,
     /// The checks for a duplicate in a start tag compare with each attribute
-    /// or declaration before it while there are fewer than `SCAN_MAX`, and
+    /// or declaration before it while there are fewer than `SCAN_MAX`
+    /// (`NAME_SCAN_MAX` for the prefixes and local names), and
     /// look up these sets after that, which they fill when they first need
     /// them: a start tag with many attributes costs time in proportion to
-    /// their number, not to its square. Each is empty when a start tag
-    /// begins: `sets_in_use` says whether one needs emptying. The paths
-    /// through the sets are out of line, so that a start tag with a few
-    /// attributes runs the code it ran before. A `BTreeSet` makes no hash
-    /// state, which would change the order of the hash maps made after a
-    /// parse.
+    /// their number, not to its square. A set of ids holds for each id the
+    /// number of the start tag that had it last, so that a start tag empties
+    /// it by taking the next number, and its memory is kept from one start
+    /// tag to the next. The paths through the sets are out of line, so that a
+    /// start tag with a few attributes runs the code it ran before. A
+    /// `BTreeSet` makes no hash state, which would change the order of the
+    /// hash maps made after a parse.
     ///
     /// The prefixes and local names of the attributes of the start tag that
     /// is being read.
     attribute_names: BTreeSet<(&'a str, &'a str)>,
     /// The names of the attributes of the element that is being opened.
-    attribute_ids: BTreeSet<NameId>,
+    attribute_ids: IdSet,
     /// The prefixes that the start tag that is being read declares.
-    declared_prefixes: BTreeSet<PrefixId>,
-    /// Whether one of the three sets above holds something.
+    declared_prefixes: IdSet,
+    /// Whether one of the three sets above holds the keys of the start tag
+    /// that was read last.
     sets_in_use: bool,
     seen_ids: HashSet<String>,
     id_nodes: HashMap<String, NodeId>,
@@ -428,10 +436,11 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
             name_id_builder,
             element_builder: None,
             attributes: Vec::new(),
+            attribute_keys: Vec::new(),
             attribute_spans: Vec::new(),
             attribute_names: BTreeSet::new(),
-            attribute_ids: BTreeSet::new(),
-            declared_prefixes: BTreeSet::new(),
+            attribute_ids: IdSet::default(),
+            declared_prefixes: IdSet::default(),
             sets_in_use: false,
             seen_ids: HashSet::new(),
             id_nodes: HashMap::new(),
@@ -444,6 +453,7 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
     fn element(&mut self, prefix: StrSpan<'a>, name: StrSpan<'a>) {
         self.element_builder = Some(ElementBuilder { prefix, name });
         self.attributes.clear();
+        self.attribute_keys.clear();
         if self.sets_in_use {
             self.clear_sets();
         }
@@ -455,8 +465,8 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
     #[inline(never)]
     fn clear_sets(&mut self) {
         self.attribute_names.clear();
-        self.attribute_ids.clear();
-        self.declared_prefixes.clear();
+        self.attribute_ids.in_use = false;
+        self.declared_prefixes.in_use = false;
         self.sets_in_use = false;
     }
 
@@ -465,17 +475,18 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
     #[cold]
     #[inline(never)]
     fn is_declared_in_set(&mut self, prefix_id: PrefixId) -> bool {
-        if self.declared_prefixes.is_empty() {
-            let declarations = self.name_id_builder.declarations();
-            self.declared_prefixes
-                .extend(declarations.iter().map(|&(p, _)| p));
+        if !self.declared_prefixes.in_use {
+            self.declared_prefixes.start();
+            for &(declared, _) in self.name_id_builder.declarations() {
+                self.declared_prefixes.insert(declared.0);
+            }
             self.sets_in_use = true;
         }
-        !self.declared_prefixes.insert(prefix_id)
+        self.declared_prefixes.insert(prefix_id.0)
     }
 
     /// Whether the start tag has an attribute with this prefix and local
-    /// name already, through the set, for a start tag with `SCAN_MAX`
+    /// name already, through the set, for a start tag with `NAME_SCAN_MAX`
     /// attributes or more.
     #[cold]
     #[inline(never)]
@@ -496,12 +507,14 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
     #[cold]
     #[inline(never)]
     fn is_attribute_id_in_set(&mut self, name_id: NameId) -> bool {
-        if self.attribute_ids.is_empty() {
-            self.attribute_ids
-                .extend(self.attribute_spans.iter().map(|&(seen, _, _)| seen));
+        if !self.attribute_ids.in_use {
+            self.attribute_ids.start();
+            for &(seen, _, _) in &self.attribute_spans {
+                self.attribute_ids.insert(seen.0);
+            }
             self.sets_in_use = true;
         }
-        !self.attribute_ids.insert(name_id)
+        self.attribute_ids.insert(name_id.0)
     }
 
     /// A namespace declaration: the attribute `xmlns` declares the default
@@ -569,11 +582,28 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
         name: StrSpan<'a>,
         value: StrSpan<'a>,
     ) -> Result<(), ParseError> {
-        let is_duplicate = if self.attributes.len() < SCAN_MAX {
-            self.attributes.iter().any(|attribute_builder| {
-                attribute_builder.prefix.as_str() == prefix.as_str()
-                    && attribute_builder.name.as_str() == name.as_str()
-            })
+        let is_duplicate = if self.attributes.is_empty() {
+            false
+        } else if self.attributes.len() < NAME_SCAN_MAX {
+            if self.attribute_keys.is_empty() {
+                // the first attribute has no key yet: a start tag with one
+                // attribute does not make one
+                let first = &self.attributes[0];
+                let first_key = name_key(first.prefix.as_str(), first.name.as_str());
+                self.attribute_keys.push(first_key);
+            }
+            let key = name_key(prefix.as_str(), name.as_str());
+            let is_duplicate = self.attribute_keys.iter().zip(&self.attributes).any(
+                |(&seen, attribute_builder)| {
+                    seen == key
+                        && attribute_builder.prefix.as_str() == prefix.as_str()
+                        && attribute_builder.name.as_str() == name.as_str()
+                },
+            );
+            // the key of the attribute that is pushed below, if it is not a
+            // duplicate
+            self.attribute_keys.push(key);
+            is_duplicate
         } else {
             self.is_attribute_in_set(prefix.as_str(), name.as_str())
         };
@@ -761,6 +791,7 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
         }
     }
 
+    #[inline]
     fn text(&mut self, content: StrSpan<'a>, xot: &mut Xot) -> Result<NodeId, ParseError> {
         let content = parse_text_in(content.as_str().into(), content.start(), &mut self.buffer)
             .map_err(|e| entity_error(&self.dtd, e, content))?;
@@ -984,15 +1015,21 @@ struct NameIdBuilder<'a> {
     /// the namespace declarations of each open element in the order of the
     /// text, and then those of the start tag that is being read.
     bindings: Namespaces,
-    /// For each prefix id, one more than the place in `bindings` of the
-    /// innermost declaration of the prefix, or 0 if it is not bound: the
-    /// namespace of a prefix is found in constant time, however many
-    /// declarations are in scope.
+    /// While `indexed`: for each prefix id, one more than the place in
+    /// `bindings` of the innermost declaration of the prefix, or 0 if it is
+    /// not bound, so that the namespace of a prefix is found in constant
+    /// time, however many declarations are in scope. Otherwise all 0.
     innermost: Vec<u32>,
-    /// For each place in `bindings`, what `innermost` held for its prefix
-    /// before that declaration, which it holds again when the declaration
-    /// goes out of scope.
+    /// While `indexed`: for each place in `bindings`, what `innermost` held
+    /// for its prefix before that declaration, which it holds again when the
+    /// declaration goes out of scope. Otherwise empty.
     shadowed: Vec<u32>,
+    /// Whether `innermost` and `shadowed` are kept: from when more than
+    /// `INDEX_ABOVE` bindings are in scope until fewer than `INDEX_BELOW`
+    /// are. With fewer bindings, the namespace of a prefix is found by a
+    /// scan of the bindings from the innermost, which costs less than
+    /// keeping the index.
+    indexed: bool,
     /// Where the declarations of the start tag that is being read, or of the
     /// element that was opened last, start in `bindings`.
     declarations_start: usize,
@@ -1058,6 +1095,7 @@ impl<'a> NameIdBuilder<'a> {
             bindings: Vec::new(),
             innermost: Vec::new(),
             shadowed: Vec::new(),
+            indexed: false,
             declarations_start: 0,
             open_elements: Vec::new(),
             prefix_ids: HashMap::new(),
@@ -1079,14 +1117,42 @@ impl<'a> NameIdBuilder<'a> {
     }
 
     /// A namespace declaration of the start tag that is being read.
+    #[inline]
     fn declare(&mut self, prefix_id: PrefixId, namespace_id: NamespaceId) {
-        let index = prefix_id.0 as usize;
+        self.bindings.push((prefix_id, namespace_id));
+        if self.indexed {
+            self.index_last();
+        } else if self.bindings.len() > INDEX_ABOVE {
+            self.make_index();
+        }
+    }
+
+    /// Add the last of the bindings to the index.
+    #[cold]
+    #[inline(never)]
+    fn index_last(&mut self) {
+        let place = self.bindings.len();
+        let index = self.bindings[place - 1].0 .0 as usize;
         if index >= self.innermost.len() {
             self.innermost.resize(index + 1, 0);
         }
         self.shadowed.push(self.innermost[index]);
-        self.bindings.push((prefix_id, namespace_id));
-        self.innermost[index] = self.bindings.len() as u32;
+        self.innermost[index] = place as u32;
+    }
+
+    /// Start to keep the index of the bindings, which are many now.
+    #[cold]
+    #[inline(never)]
+    fn make_index(&mut self) {
+        for place in 0..self.bindings.len() {
+            let index = self.bindings[place].0 .0 as usize;
+            if index >= self.innermost.len() {
+                self.innermost.resize(index + 1, 0);
+            }
+            self.shadowed.push(self.innermost[index]);
+            self.innermost[index] = place as u32 + 1;
+        }
+        self.indexed = true;
     }
 
     /// The namespace declarations of the start tag that is being read, or
@@ -1122,7 +1188,7 @@ impl<'a> NameIdBuilder<'a> {
             .expect("Cannot close document node");
         // its declarations go out of scope, the last first: each prefix is
         // bound again as it was before
-        if closed.declarations_start < self.bindings.len() {
+        if self.indexed && closed.declarations_start < self.bindings.len() {
             self.unbind(closed.declarations_start);
         }
         self.bindings.truncate(closed.declarations_start);
@@ -1130,7 +1196,8 @@ impl<'a> NameIdBuilder<'a> {
     }
 
     /// The declarations from `start` on go out of scope: each prefix they
-    /// declare is bound again as it was before them.
+    /// declare is bound again in the index as it was before them. With
+    /// fewer than `INDEX_BELOW` bindings left, the index is not kept.
     #[inline(never)]
     fn unbind(&mut self, start: usize) {
         for place in (start..self.bindings.len()).rev() {
@@ -1138,6 +1205,13 @@ impl<'a> NameIdBuilder<'a> {
             self.innermost[prefix_id.0 as usize] = self.shadowed[place];
         }
         self.shadowed.truncate(start);
+        if start < INDEX_BELOW {
+            for &(prefix_id, _) in &self.bindings[..start] {
+                self.innermost[prefix_id.0 as usize] = 0;
+            }
+            self.shadowed.clear();
+            self.indexed = false;
+        }
     }
 
     /// The id of `prefix`, as `xot.prefix_lookup.get_id_mut` gives it.
@@ -1231,6 +1305,22 @@ impl<'a> NameIdBuilder<'a> {
     #[inline]
     fn namespace_id(&self, prefix_id: PrefixId) -> Option<NamespaceId> {
         // the innermost declaration of the prefix
+        if self.indexed {
+            self.indexed_namespace_id(prefix_id)
+        } else {
+            self.bindings
+                .iter()
+                .rev()
+                .find(|(p, _)| *p == prefix_id)
+                .map(|&(_, namespace_id)| namespace_id)
+        }
+    }
+
+    /// The namespace that `prefix_id` is bound to in scope, if any, through
+    /// the index.
+    #[cold]
+    #[inline(never)]
+    fn indexed_namespace_id(&self, prefix_id: PrefixId) -> Option<NamespaceId> {
         match self.innermost.get(prefix_id.0 as usize) {
             Some(&place) if place > 0 => Some(self.bindings[place as usize - 1].1),
             _ => None,
@@ -1344,10 +1434,82 @@ impl From<std::ops::Range<usize>> for Span {
 
 type AttributeSpans = Vec<(NameId, Span, Span)>;
 
+/// With more bindings than this in scope, the namespace of a prefix is
+/// found through an index (see `NameIdBuilder::indexed`), until fewer than
+/// `INDEX_BELOW` are in scope: an element that declares a few prefixes
+/// does not make the index and drop it again each time.
+const INDEX_ABOVE: usize = 64;
+const INDEX_BELOW: usize = 32;
+
 /// Up to how many attributes or declarations of a start tag a check for a
 /// duplicate compares with each one before it, before it uses a set (see
 /// `DocumentBuilder::attribute_names`).
-const SCAN_MAX: usize = 16;
+const SCAN_MAX: usize = 32;
+
+/// Up to how many attributes of a start tag the check for a duplicate
+/// prefix and local name compares with each one before it, before it uses
+/// `DocumentBuilder::attribute_names`: below this many, comparing the keys
+/// of `name_key` with each attribute before is cheaper than filling the set.
+const NAME_SCAN_MAX: usize = 128;
+
+/// A key of a prefix and a local name, made of their lengths and of a few
+/// of their bytes: two attributes with the same prefix and local name have
+/// the same key, so the check for a duplicate compares the strings only
+/// where the keys are equal (which, for names that differ, is rare: the
+/// names of a start tag mostly differ in their last bytes). It is not a
+/// hash: whatever the keys, the check compares at most `NAME_SCAN_MAX`
+/// attributes with each one.
+#[inline]
+fn name_key(prefix: &str, name: &str) -> u64 {
+    let prefix = prefix.as_bytes();
+    let name = name.as_bytes();
+    let len = name.len();
+    let byte = |bytes: &[u8], at: usize| bytes.get(at).map_or(0, |&b| b as u64);
+    ((len as u64) << 40)
+        ^ ((prefix.len() as u64) << 32)
+        ^ byte(name, len.wrapping_sub(1))
+        ^ (byte(name, len.wrapping_sub(2)) << 8)
+        ^ (byte(name, len.wrapping_sub(3)) << 16)
+        ^ (byte(name, len / 2) << 24)
+        ^ (byte(name, 0) << 56)
+        ^ (byte(prefix, prefix.len().wrapping_sub(1)) << 48)
+}
+
+/// A set of ids (of names or of prefixes) for the duplicate checks of a
+/// start tag: for each id, the number of the start tag that had it last. A
+/// start tag takes the next number, which empties the set without a write.
+#[derive(Default)]
+struct IdSet {
+    tags: Vec<u32>,
+    /// The number of the start tag that uses the set.
+    tag: u32,
+    /// Whether the start tag that is being read uses the set.
+    in_use: bool,
+}
+
+impl IdSet {
+    /// The set is empty for the start tag that is being read.
+    fn start(&mut self) {
+        self.tag = self.tag.wrapping_add(1);
+        if self.tag == 0 {
+            self.tags.fill(0);
+            self.tag = 1;
+        }
+        self.in_use = true;
+    }
+
+    /// Add `id`: whether it was in the set already.
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let index = id as usize;
+        if index >= self.tags.len() {
+            self.tags.resize(index + 1, 0);
+        }
+        let seen = self.tags[index] == self.tag;
+        self.tags[index] = self.tag;
+        seen
+    }
+}
 
 /// A key to use to look up span information using
 /// [`SpanInfo::get`](`crate::SpanInfo::get`)
