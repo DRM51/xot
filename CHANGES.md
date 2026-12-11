@@ -308,6 +308,14 @@
   where it does, the same error. `ParseOptions` is unchanged, and so are the
   parses without stripping.
 
+- `Xot::copy_with_stripping` copies a document node of either form into a
+  new tree of the form that the `ParseOptions` ask for, and leaves out the
+  text nodes of whitespace only that a `WhitespaceStripping` names: the copy
+  is the tree that `Xot::parse_with_stripping` makes from the serialization
+  of the source, which is not changed. A compact copy that does not fit is
+  mutable, as a parse is. A node that is not a document node gives
+  `Error::NotDocument`.
+
 ### Bugs fixed
 
 - `NameId`, `PrefixId` and `NamespaceId` were 16 bits, and a `Xot` that had

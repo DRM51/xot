@@ -1173,6 +1173,10 @@ const CALLED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     ("compact_reader", "check_reader"),
     ("place", "check_reader: CompactReader::place"),
+    (
+        "copy_with_stripping",
+        "tests/test_copy_stripping.rs: from and to both forms, against a parse",
+    ),
 ];
 
 /// The names that the table calls and that are not public functions that

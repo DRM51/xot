@@ -2243,6 +2243,62 @@ impl Xot {
         }
     }
 
+    /// Copy the tree of `document`, a document node, into a new tree of the
+    /// form that `options` asks for, mutable or compact, and leave out the
+    /// text nodes of whitespace only that `stripping` names, as
+    /// [`Xot::parse_with_stripping`] does: the copy is the tree that it makes
+    /// from the serialization of `document`. `document` can be of either
+    /// form, and is not changed. Text nodes next to each other in `document`
+    /// become one. `options.fragment` says whether the document node of the
+    /// copy is the root of a fragment, which asks
+    /// [`WhitespaceStripping::strips_fragment_root`]. A copy that a compact
+    /// tree has no room for is mutable, as a parse is.
+    ///
+    /// You get [`Error::NotDocument`](crate::Error::NotDocument) if `document`
+    /// is not a document node.
+    ///
+    /// ```rust
+    /// use xot::{ParseOptions, WhitespaceStripping, Xot};
+    ///
+    /// struct All;
+    ///
+    /// impl WhitespaceStripping for All {
+    ///     fn strips(&self, _namespace: &str, _local_name: &str) -> bool {
+    ///         true
+    ///     }
+    /// }
+    ///
+    /// let mut xot = Xot::new();
+    /// let document = xot.parse("<a>\n  <b> x </b>\n</a>")?;
+    /// let options = ParseOptions::new().compact(true);
+    /// let copy = xot.copy_with_stripping(document, options, &All)?;
+    /// assert!(xot.is_compact(copy));
+    /// assert_eq!(xot.to_string(copy)?, "<a><b> x </b></a>");
+    /// assert_eq!(xot.to_string(document)?, "<a>\n  <b> x </b>\n</a>");
+    /// # Ok::<(), xot::Error>(())
+    /// ```
+    pub fn copy_with_stripping(
+        &mut self,
+        document: Node,
+        options: ParseOptions,
+        stripping: &dyn WhitespaceStripping,
+    ) -> Result<Node, crate::Error> {
+        if !matches!(self.view(document), crate::NodeView::Document) {
+            return Err(crate::Error::NotDocument(document));
+        }
+        if options.compact {
+            if self.arena.compact().has_room() {
+                let filter = StripText::new(stripping, options.fragment);
+                if let Some(copy) = self.copy_into(document, CompactSink::new(), filter) {
+                    return Ok(copy);
+                }
+            }
+            self.arena.compact_mut().count_fallback();
+        }
+        let filter = StripText::new(stripping, options.fragment);
+        Ok(self.copy_into(document, MutableSink::default(), filter))
+    }
+
     /// Parse bytes containing XML as [`Xot::parse_with_stripping`] parses a
     /// string, after decoding them as [`Xot::parse_bytes`] does.
     pub fn parse_bytes_with_stripping(

@@ -2,8 +2,15 @@
 //! document, leaves out the text nodes of whitespace only under the elements
 //! that a [`WhitespaceStripping`] names.
 
-use crate::id::NameId;
-use crate::xotdata::Xot;
+use std::borrow::Cow;
+
+use ahash::{HashMap, RandomState};
+
+use crate::arena::{NodeEdge, NodeId};
+use crate::id::{NameId, NamespaceId, PrefixId};
+use crate::parse::TreeSink;
+use crate::xmlvalue::NodeView;
+use crate::xotdata::{Node, Xot};
 
 /// Which elements lose their text nodes of whitespace only, as
 /// [`Xot::parse_with_stripping`], [`Xot::parse_bytes_with_stripping`] and
@@ -172,4 +179,153 @@ pub(crate) fn xml_space(value: &str) -> Option<bool> {
 pub(crate) fn is_whitespace(text: &str) -> bool {
     text.bytes()
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+/// The seeds of the hash map of the `xml:id` values of a copy: fixed, so that
+/// a copy takes no seed from the process-wide source and leaves the order of
+/// the hash maps made after it as it was.
+const ID_SEEDS: [u64; 4] = [1, 2, 3, 4];
+
+impl Xot {
+    /// The copy of the tree of `document`, a document node, into `sink`, with
+    /// `filter` on its text, for [`Xot::copy_with_stripping`]: the nodes go to
+    /// the sink in document order, as a parse gives them, and text nodes next
+    /// to each other go as one.
+    pub(crate) fn copy_into<S: TreeSink>(
+        &mut self,
+        document: Node,
+        mut sink: S,
+        mut filter: StripText<'_>,
+    ) -> S::Done {
+        let top = sink.document(self);
+        // the copies of the open elements, the innermost last
+        let mut open: Vec<NodeId> = Vec::new();
+        // the text of the text nodes in a row so far, whether there is one
+        // (a text node can be empty), and a value read from the source, each
+        // kept from one node to the next
+        let mut text = String::new();
+        let mut has_text = false;
+        let mut value = String::new();
+        let mut id_nodes = HashMap::with_hasher(RandomState::with_seeds(
+            ID_SEEDS[0],
+            ID_SEEDS[1],
+            ID_SEEDS[2],
+            ID_SEEDS[3],
+        ));
+        let (xml_id_id, xml_space_id) = (self.xml_id_id, self.xml_space_id);
+        // a walk that holds no borrow of the arena, so that the sink can make
+        // nodes between two steps; they take no slot of the source
+        let mut edges = self.arena.traverse_start(document.get());
+        while let Some((edge, _)) = self.arena.traverse_step(&mut edges) {
+            let node = Node::new(edge.node_id());
+            let parent = open.last().copied().unwrap_or(top);
+            // what the node is, with its text in `text` or `value`, read
+            // before the sink takes the `Xot`
+            let start = matches!(edge, NodeEdge::Start(_));
+            let event = match self.view(node) {
+                NodeView::Text(content) => {
+                    if start {
+                        text.push_str(content);
+                        has_text = true;
+                    }
+                    continue;
+                }
+                NodeView::Document => Event::Document,
+                NodeView::Element(name_id) => Event::Element(name_id),
+                NodeView::Namespace(prefix_id, namespace_id) => {
+                    Event::Namespace(prefix_id, namespace_id)
+                }
+                NodeView::Attribute(name_id, content) => {
+                    value.clear();
+                    value.push_str(content);
+                    Event::Attribute(name_id)
+                }
+                NodeView::Comment(content) => {
+                    value.clear();
+                    value.push_str(content);
+                    Event::Comment
+                }
+                NodeView::ProcessingInstruction(target, content) => {
+                    value.clear();
+                    if let Some(content) = content {
+                        value.push_str(content);
+                    }
+                    Event::ProcessingInstruction(target, content.is_some())
+                }
+            };
+            if !start {
+                if let Event::Element(_) | Event::Document = event {
+                    flush_text(self, &mut sink, &filter, parent, &mut text, &mut has_text);
+                    if let Event::Element(_) = event {
+                        sink.close_element(self, parent);
+                        filter.close();
+                        open.pop();
+                    }
+                }
+                continue;
+            }
+            match event {
+                Event::Document => {}
+                Event::Element(name_id) => {
+                    flush_text(self, &mut sink, &filter, parent, &mut text, &mut has_text);
+                    let space = self.get_attribute(node, xml_space_id).and_then(xml_space);
+                    let element = sink.element(self, parent, name_id);
+                    filter.open(self, name_id, space);
+                    open.push(element);
+                }
+                Event::Namespace(prefix_id, namespace_id) => {
+                    sink.namespace(self, parent, prefix_id, namespace_id);
+                }
+                Event::Attribute(name_id) => {
+                    if name_id == xml_id_id {
+                        id_nodes.entry(value.clone()).or_insert(parent);
+                    }
+                    sink.attribute(self, parent, name_id, Cow::Borrowed(&value));
+                }
+                Event::Comment => {
+                    flush_text(self, &mut sink, &filter, parent, &mut text, &mut has_text);
+                    sink.comment(self, parent, Cow::Borrowed(&value));
+                }
+                Event::ProcessingInstruction(target, has_content) => {
+                    flush_text(self, &mut sink, &filter, parent, &mut text, &mut has_text);
+                    let content = has_content.then_some(Cow::Borrowed(value.as_str()));
+                    sink.processing_instruction(self, parent, target, content);
+                }
+            }
+        }
+        sink.complete(self, top, id_nodes)
+    }
+}
+
+/// A node of the source of a copy, but for a text node, without the borrow
+/// of its `Xot`.
+enum Event {
+    Document,
+    Element(NameId),
+    Namespace(PrefixId, NamespaceId),
+    Attribute(NameId),
+    Comment,
+    /// Its target, and whether it has content.
+    ProcessingInstruction(NameId, bool),
+}
+
+/// The text of the text nodes in a row that ends here, as one text node of
+/// `parent` in `sink`, unless `filter` leaves it out; `text` is empty and
+/// `has_text` false after.
+fn flush_text<S: TreeSink>(
+    xot: &mut Xot,
+    sink: &mut S,
+    filter: &StripText<'_>,
+    parent: NodeId,
+    text: &mut String,
+    has_text: &mut bool,
+) {
+    if !*has_text {
+        return;
+    }
+    *has_text = false;
+    if !(filter.strips_here() && is_whitespace(text)) {
+        sink.text(xot, parent, Cow::Borrowed(text.as_str()));
+    }
+    text.clear();
 }
