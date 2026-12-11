@@ -81,6 +81,7 @@ mod parsedtree;
 #[cfg(feature = "proptest")]
 pub mod proptest;
 mod serialize;
+mod strip;
 mod textbuf;
 
 mod unpretty;
@@ -101,6 +102,7 @@ pub use nodemap::{
 pub use parse::{CompactStats, ParseOptions, Span, SpanInfo, SpanInfoKey};
 pub use parsedtree::ParsedTree;
 pub use serialize::Html5;
+pub use strip::WhitespaceStripping;
 pub use xmlvalue::{
     Attribute, AttributeView, Comment, Element, MutableElement, MutableNamespace, Namespace,
     NodeView, Prefixes, ProcessingInstruction, ProcessingInstructionView, Text, Value, ValueType,

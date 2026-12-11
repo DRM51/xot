@@ -11,6 +11,9 @@ use crate::encoding::decode;
 use crate::entity::{normalize_line_ends, parse_attribute_in, parse_text_in};
 use crate::error::ParseError;
 use crate::id::{NameId, PrefixId};
+use crate::strip::{
+    is_whitespace, xml_space, KeepText, StripText, TextFilter, WhitespaceStripping,
+};
 use crate::xmlvalue::{Attribute, Comment, Element, Namespace, ProcessingInstruction, Text, Value};
 use crate::xotdata::{Node, Xot, XMLNS_NAMESPACE, XML_NAMESPACE};
 use crate::NamespaceId;
@@ -349,8 +352,17 @@ impl TreeSink for MutableSink {
 ///
 /// `'a` is the lifetime of the text that the tokenizer reads: names and
 /// values borrow from it until they go into the tree, which `sink` stores.
-struct DocumentBuilder<'a, S: TreeSink> {
+/// `W` says which text of whitespace only is left out: none for a parse
+/// without stripping, which then makes no check for it.
+struct DocumentBuilder<'a, S: TreeSink, W: TextFilter = KeepText> {
     sink: S,
+    filter: W,
+    /// Text of whitespace only that `filter` would leave out, and where it
+    /// starts, while no other text follows it: if text that is not
+    /// whitespace only comes next, the text node starts with it; if a node
+    /// that is not text comes next, it is left out.
+    held: String,
+    held_start: Option<usize>,
     tree: NodeId,
     current_node_id: NodeId,
     /// The text node that came last, while it is the last child of the
@@ -400,12 +412,15 @@ struct DocumentBuilder<'a, S: TreeSink> {
     dtd: Option<Box<Dtd>>,
 }
 
-impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
-    fn new(xot: &mut Xot, mut sink: S) -> Self {
+impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
+    fn new(xot: &mut Xot, mut sink: S, filter: W) -> Self {
         let document = sink.document(xot);
         let name_id_builder = NameIdBuilder::new(xot);
         DocumentBuilder {
             sink,
+            filter,
+            held: String::new(),
+            held_start: None,
             tree: document,
             current_node_id: document,
             last_text: None,
@@ -624,6 +639,10 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
         }
         self.current_node_id = node_id;
         self.last_text = None;
+        if W::STRIPS {
+            self.drop_held();
+        }
+        let mut space = None;
 
         // add namespace nodes
         for &(prefix_id, namespace_id) in self.name_id_builder.declarations() {
@@ -672,17 +691,25 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
                 self.id_nodes.insert(value.to_string(), node_id);
             }
 
+            if W::STRIPS && name_id == xot.xml_space_id {
+                space = xml_space(&value);
+            }
+
             self.attribute_spans.push((name_id, name_span, value_span));
             self.sink.attribute(xot, node_id, name_id, value);
         }
         // the vector keeps its room for the next start tag
         self.attributes = attributes;
+        if W::STRIPS {
+            self.filter.open(xot, name_id, space);
+        }
 
         Ok((node_id, span))
     }
 
     /// Text in the current node: a text node, or more text in the text node
     /// before it if that is the last child of the current node.
+    #[inline(always)]
     fn add_text(&mut self, content: Cow<'_, str>, xot: &mut Xot) -> NodeId {
         if let Some(last) = self.last_text {
             self.sink.append_text(xot, last, &content);
@@ -694,6 +721,44 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
         }
         self.last_text = Some(node_id);
         node_id
+    }
+
+    /// Text in the current node, from `span`, after its references and line
+    /// ends, when `filter` can strip: the text node it went into and the span
+    /// to record for it, or nothing if it is held (see `held`). Text of
+    /// whitespace only is held while it is all the text of a node so far in
+    /// an element that `filter` strips, and other text starts the text node
+    /// with what is held.
+    fn add_stripped_text(
+        &mut self,
+        content: Cow<'_, str>,
+        span: Span,
+        xot: &mut Xot,
+    ) -> Option<(NodeId, Span)> {
+        if self.last_text.is_none() && self.filter.strips_here() {
+            if is_whitespace(&content) {
+                self.held.push_str(&content);
+                self.held_start.get_or_insert(span.start);
+                return None;
+            }
+            if let Some(start) = self.held_start.take() {
+                let held = std::mem::take(&mut self.held);
+                let node_id = self.add_text(Cow::Borrowed(held.as_str()), xot);
+                self.held = held;
+                self.held.clear();
+                self.add_text(content, xot);
+                return Some((node_id, Span::new(start, span.end)));
+            }
+        }
+        Some((self.add_text(content, xot), span))
+    }
+
+    /// Text that `filter` leaves out, as a node that is not text follows it.
+    #[inline]
+    fn drop_held(&mut self) {
+        if self.held_start.take().is_some() {
+            self.held.clear();
+        }
     }
 
     fn text(&mut self, content: StrSpan<'a>, xot: &mut Xot) -> Result<NodeId, ParseError> {
@@ -709,6 +774,29 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
         Ok(self.add_text(content, xot))
     }
 
+    /// [`DocumentBuilder::text`] when `filter` can strip.
+    fn stripped_text(
+        &mut self,
+        content: StrSpan<'a>,
+        xot: &mut Xot,
+    ) -> Result<Option<(NodeId, Span)>, ParseError> {
+        let span = content.into();
+        let content = parse_text_in(content.as_str().into(), content.start(), &mut self.buffer)
+            .map_err(|e| entity_error(&self.dtd, e, content))?;
+        Ok(self.add_stripped_text(content, span, xot))
+    }
+
+    /// [`DocumentBuilder::cdata_text`] when `filter` can strip.
+    fn stripped_cdata_text(
+        &mut self,
+        content: StrSpan<'a>,
+        xot: &mut Xot,
+    ) -> Result<Option<(NodeId, Span)>, ParseError> {
+        let span = content.into();
+        let content = normalize_line_ends(content.as_str());
+        Ok(self.add_stripped_text(content, span, xot))
+    }
+
     /// Close the current element, at its end tag or at the end of its empty
     /// element tag: its parent becomes the current node.
     fn close_current(&mut self, xot: &mut Xot) -> NodeId {
@@ -716,6 +804,10 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
         self.sink.close_element(xot, closed_node_id);
         self.current_node_id = self.name_id_builder.close();
         self.last_text = None;
+        if W::STRIPS {
+            self.drop_held();
+            self.filter.close();
+        }
         closed_node_id
     }
 
@@ -762,6 +854,9 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
         let content = normalize_line_ends(content);
         let node_id = self.sink.comment(xot, self.current_node_id, content);
         self.last_text = None;
+        if W::STRIPS {
+            self.drop_held();
+        }
         Ok(node_id)
     }
 
@@ -784,6 +879,9 @@ impl<'a, S: TreeSink> DocumentBuilder<'a, S> {
             content.map(normalize_line_ends),
         );
         self.last_text = None;
+        if W::STRIPS {
+            self.drop_held();
+        }
         Ok(node_id)
     }
 
@@ -1584,7 +1682,19 @@ impl Xot {
         recorder: &mut R,
         sink: S,
     ) -> Result<S::Done, ParseError> {
-        let builder = self._parse(tokenizer, xml, recorder, sink)?;
+        self.parse_tokens_as_document_with(tokenizer, xml, recorder, sink, KeepText)
+    }
+
+    /// [`Xot::parse_tokens_as_document`], with `filter` on the text.
+    fn parse_tokens_as_document_with<R: SpanRecorder, S: TreeSink, W: TextFilter>(
+        &mut self,
+        tokenizer: Tokenizer<'_>,
+        xml: &str,
+        recorder: &mut R,
+        sink: S,
+        filter: W,
+    ) -> Result<S::Done, ParseError> {
+        let builder = self._parse(tokenizer, xml, recorder, sink, filter)?;
         if let Err(error) = builder.check_document(xml, recorder) {
             builder.abandon(self);
             return Err(error);
@@ -1624,8 +1734,19 @@ impl Xot {
         recorder: &mut R,
         sink: S,
     ) -> Result<S::Done, ParseError> {
+        self.parse_fragment_document_with(xml, recorder, sink, KeepText)
+    }
+
+    /// [`Xot::parse_fragment_document`], with `filter` on the text.
+    fn parse_fragment_document_with<R: SpanRecorder, S: TreeSink, W: TextFilter>(
+        &mut self,
+        xml: &str,
+        recorder: &mut R,
+        sink: S,
+        filter: W,
+    ) -> Result<S::Done, ParseError> {
         let tokenizer = Tokenizer::from_fragment(xml, 0..xml.len());
-        let builder = self._parse(tokenizer, xml, recorder, sink)?;
+        let builder = self._parse(tokenizer, xml, recorder, sink, filter)?;
         if !builder.is_current_node_document() {
             let current_node = Node::new(builder.current_node_id);
             // the top level node's span is the problem
@@ -1653,14 +1774,15 @@ impl Xot {
     /// Parse the tokens of `xml`, which the tokenizer reads, into `sink`,
     /// and tell `recorder` the spans of the nodes made. If the parse fails,
     /// the sink abandons what it made.
-    fn _parse<'a, R: SpanRecorder, S: TreeSink>(
+    fn _parse<'a, R: SpanRecorder, S: TreeSink, W: TextFilter>(
         &mut self,
         tokenizer: Tokenizer<'a>,
         xml: &str,
         recorder: &mut R,
         sink: S,
-    ) -> Result<DocumentBuilder<'a, S>, ParseError> {
-        let mut builder = DocumentBuilder::new(self, sink);
+        filter: W,
+    ) -> Result<DocumentBuilder<'a, S, W>, ParseError> {
+        let mut builder = DocumentBuilder::new(self, sink, filter);
         match self.parse_tokens(&mut builder, tokenizer, xml, recorder) {
             Ok(()) => Ok(builder),
             Err(error) => {
@@ -1672,9 +1794,9 @@ impl Xot {
 
     /// Give the tokens of `xml`, which the tokenizer reads, to `builder`,
     /// and tell `recorder` the spans of the nodes made.
-    fn parse_tokens<'a, R: SpanRecorder, S: TreeSink>(
+    fn parse_tokens<'a, R: SpanRecorder, S: TreeSink, W: TextFilter>(
         &mut self,
-        builder: &mut DocumentBuilder<'a, S>,
+        builder: &mut DocumentBuilder<'a, S, W>,
         mut tokenizer: Tokenizer<'a>,
         xml: &str,
         recorder: &mut R,
@@ -1710,9 +1832,19 @@ impl Xot {
                             builder.attribute(prefix, local, value)?;
                         }
                     }
+                    Text { text } if W::STRIPS => {
+                        if let Some((node_id, span)) = builder.stripped_text(text, self)? {
+                            recorder.text(node_id, span);
+                        }
+                    }
                     Text { text } => {
                         let node_id = builder.text(text, self)?;
                         recorder.text(node_id, text.into());
+                    }
+                    Cdata { text, span: _ } if W::STRIPS => {
+                        if let Some((node_id, span)) = builder.stripped_cdata_text(text, self)? {
+                            recorder.text(node_id, span);
+                        }
                     }
                     Cdata { text, span: _ } => {
                         let node_id = builder.cdata_text(text.as_str(), self)?;
@@ -2049,6 +2181,78 @@ impl Xot {
     ) -> Result<Node, ParseError> {
         let xml = decode(bytes)?;
         self.parse_with_options(&xml, options)
+    }
+
+    /// Parse a string containing XML as [`Xot::parse_with_options`] does, but
+    /// leave out the text nodes of whitespace only that `stripping` names
+    /// (see [`WhitespaceStripping`]). The tree is the one that
+    /// [`Xot::parse_with_options`] makes, without those nodes; a document
+    /// gives an error where it does, the same error.
+    ///
+    /// ```rust
+    /// use xot::{ParseOptions, WhitespaceStripping, Xot};
+    ///
+    /// struct List;
+    ///
+    /// impl WhitespaceStripping for List {
+    ///     fn strips(&self, _namespace: &str, local_name: &str) -> bool {
+    ///         local_name == "list"
+    ///     }
+    /// }
+    ///
+    /// let mut xot = Xot::new();
+    /// let xml = "<list>\n  <item> one </item>\n</list>";
+    /// let options = ParseOptions::new().compact(true);
+    /// let document = xot.parse_with_stripping(xml, options, &List)?;
+    /// assert!(xot.is_compact(document));
+    /// assert_eq!(xot.to_string(document)?, "<list><item> one </item></list>");
+    /// # Ok::<(), xot::Error>(())
+    /// ```
+    pub fn parse_with_stripping(
+        &mut self,
+        xml: &str,
+        options: ParseOptions,
+        stripping: &dyn WhitespaceStripping,
+    ) -> Result<Node, ParseError> {
+        // a document that a compact tree has no room for parses mutable
+        if options.compact {
+            if self.arena.compact().has_room() {
+                let mut spans = ErrorSpans::default();
+                let sink = CompactSink::new();
+                let filter = StripText::new(stripping, options.fragment);
+                let compact = if options.fragment {
+                    self.parse_fragment_document_with(xml, &mut spans, sink, filter)?
+                } else {
+                    let tokenizer = Tokenizer::from(xml);
+                    self.parse_tokens_as_document_with(tokenizer, xml, &mut spans, sink, filter)?
+                };
+                if let Some(document) = compact {
+                    return Ok(document);
+                }
+            }
+            self.arena.compact_mut().count_fallback();
+        }
+        let mut spans = ErrorSpans::default();
+        let sink = MutableSink::default();
+        let filter = StripText::new(stripping, options.fragment);
+        if options.fragment {
+            self.parse_fragment_document_with(xml, &mut spans, sink, filter)
+        } else {
+            let tokenizer = Tokenizer::from(xml);
+            self.parse_tokens_as_document_with(tokenizer, xml, &mut spans, sink, filter)
+        }
+    }
+
+    /// Parse bytes containing XML as [`Xot::parse_with_stripping`] parses a
+    /// string, after decoding them as [`Xot::parse_bytes`] does.
+    pub fn parse_bytes_with_stripping(
+        &mut self,
+        bytes: &[u8],
+        options: ParseOptions,
+        stripping: &dyn WhitespaceStripping,
+    ) -> Result<Node, ParseError> {
+        let xml = decode(bytes)?;
+        self.parse_with_stripping(&xml, options, stripping)
     }
 }
 

@@ -292,6 +292,22 @@
   can read them to decide when to start a new one. Each is read in constant
   time.
 
+- The new trait `WhitespaceStripping` names the elements whose text nodes of
+  whitespace only are left out, by the namespace URI and the local name of
+  the element, and says whether the document node of a fragment loses them
+  too. `Xot::parse_with_stripping` and `Xot::parse_bytes_with_stripping`
+  parse as `Xot::parse_with_options` and `Xot::parse_bytes_with_options` do,
+  into a mutable or a compact tree as the `ParseOptions` say, and leave these
+  text nodes out as they go. A text node is the text, the CDATA sections and
+  the references next to each other, and it is left out when all of it is
+  spaces, tabs, carriage returns and newlines. An `xml:space` attribute
+  with the value `preserve` on the element or around it keeps its text,
+  unless one with the value `default` is closer; another value changes
+  nothing. The trait is asked once per name in a parse. A parse that strips
+  nothing makes the tree of `Xot::parse_with_options`, and gives an error
+  where it does, the same error. `ParseOptions` is unchanged, and so are the
+  parses without stripping.
+
 ### Bugs fixed
 
 - `NameId`, `PrefixId` and `NamespaceId` were 16 bits, and a `Xot` that had

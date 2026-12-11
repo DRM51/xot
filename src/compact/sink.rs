@@ -57,7 +57,7 @@ impl CompactSink {
 
     /// Add the record of a node at the next place, whose subtree ends there
     /// so far, and give its handle.
-    #[inline]
+    #[inline(always)]
     fn add(&mut self, parent: u32, kind: u32, a: u32, b: u32) -> NodeId {
         if self.len == self.most {
             return self.give_up();
@@ -147,17 +147,17 @@ impl TreeSink for CompactSink {
     /// tree or the registry has no room for it.
     type Done = Option<Node>;
 
-    #[inline]
+    #[inline(always)]
     fn document(&mut self, _xot: &mut Xot) -> NodeId {
         self.add(NO_PARENT, KIND_DOCUMENT, 0, 0)
     }
 
-    #[inline]
+    #[inline(always)]
     fn element(&mut self, _xot: &mut Xot, parent: NodeId, name_id: NameId) -> NodeId {
         self.add(place_of(parent.index1()), KIND_ELEMENT, name_id.0, 0)
     }
 
-    #[inline]
+    #[inline(always)]
     fn namespace(
         &mut self,
         _xot: &mut Xot,
@@ -177,7 +177,7 @@ impl TreeSink for CompactSink {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn attribute(&mut self, _xot: &mut Xot, element: NodeId, name_id: NameId, value: Cow<'_, str>) {
         let parent = place_of(element.index1());
         let value = self.value(&value);
@@ -187,7 +187,7 @@ impl TreeSink for CompactSink {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn text(&mut self, _xot: &mut Xot, parent: NodeId, content: Cow<'_, str>) -> NodeId {
         let Some(place) = self.texts.push(&content) else {
             return self.give_up();
@@ -200,7 +200,7 @@ impl TreeSink for CompactSink {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     fn append_text(&mut self, _xot: &mut Xot, text: NodeId, content: &str) {
         if self.too_large {
             return;
@@ -219,13 +219,13 @@ impl TreeSink for CompactSink {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn comment(&mut self, _xot: &mut Xot, parent: NodeId, content: Cow<'_, str>) -> NodeId {
         let value = self.value(&content);
         self.add(place_of(parent.index1()), KIND_COMMENT, value, 0)
     }
 
-    #[inline]
+    #[inline(always)]
     fn processing_instruction(
         &mut self,
         _xot: &mut Xot,
@@ -245,7 +245,7 @@ impl TreeSink for CompactSink {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     fn close_element(&mut self, _xot: &mut Xot, element: NodeId) {
         if !self.too_large {
             let last = self.len - 1;
@@ -267,6 +267,6 @@ impl TreeSink for CompactSink {
     }
 
     /// What the sink made goes with it; the registry never saw it.
-    #[inline]
+    #[inline(always)]
     fn abandon(&mut self, _xot: &mut Xot) {}
 }

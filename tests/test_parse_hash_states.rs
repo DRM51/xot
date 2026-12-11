@@ -4,13 +4,13 @@
 //! changes the order of every hash map made after it in the process. A
 //! source that counts the seeds it gives shows how many a parse makes: the
 //! same for every document, however many attributes or declarations a start
-//! tag has.
+//! tag has, and the same with whitespace stripping as without.
 //!
 //! The source can be set once per process, so this file has one test.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use xot::{ParseOptions, Xot};
+use xot::{ParseOptions, WhitespaceStripping, Xot};
 
 static STATES: AtomicUsize = AtomicUsize::new(0);
 
@@ -19,6 +19,14 @@ struct Counter;
 impl ahash::random_state::RandomSource for Counter {
     fn gen_hasher_seed(&self) -> usize {
         STATES.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+
+struct All;
+
+impl WhitespaceStripping for All {
+    fn strips(&self, _namespace: &str, _local_name: &str) -> bool {
+        true
     }
 }
 
@@ -37,6 +45,7 @@ fn a_parse_makes_the_same_hash_states_for_every_start_tag() {
         .collect();
     let documents = [
         "<r><a x='1'/>text<b/></r>".to_string(),
+        "<r>\n  <a xml:space='preserve'> </a>\n  <b> x </b>\n</r>".to_string(),
         format!("<r{}/>", many_attributes),
         format!("<r{}><p0:a p1:b='v'/></r>", many_declarations),
     ];
@@ -47,6 +56,9 @@ fn a_parse_makes_the_same_hash_states_for_every_start_tag() {
             let options = ParseOptions::new().compact(compact);
             counts.push(states_of(|| {
                 xot.parse_with_options(document, options).unwrap();
+            }));
+            counts.push(states_of(|| {
+                xot.parse_with_stripping(document, options, &All).unwrap();
             }));
         }
     }
