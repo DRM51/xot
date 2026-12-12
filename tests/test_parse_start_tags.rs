@@ -60,12 +60,19 @@ fn repeated_declaration(count: usize, repeat: usize) -> String {
 /// or very many.
 fn cases() -> Vec<(usize, usize)> {
     let mut cases = Vec::new();
-    for count in [1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 100_000] {
-        for repeat in [1, 16, 17, 32, 33, 128, 129, count] {
+    for count in [
+        1, 7, 8, 9, 11, 12, 13, 15, 16, 17, 31, 32, 33, 39, 40, 41, 47, 48, 49, 127, 128, 129,
+    ] {
+        for repeat in [
+            1, 7, 8, 9, 12, 13, 16, 17, 32, 33, 40, 41, 48, 49, 128, 129, count,
+        ] {
             if repeat <= count {
                 cases.push((count, repeat));
             }
         }
+    }
+    for repeat in [1, 16, 17, 32, 33, 128, 129, 100_000] {
+        cases.push((100_000, repeat));
     }
     cases
 }
@@ -311,7 +318,7 @@ fn the_duplicate_checks_of_one_start_tag_do_not_see_those_of_another() {
     // many start tags with many attributes of the same names, and a few
     // with fewer, then a duplicate in the last one, on both sides of the
     // counts where the checks change how they work
-    for count in [15, 16, 17, 20, 40, 63, 64] {
+    for count in [7, 8, 9, 12, 13, 15, 16, 17, 20, 40, 48, 49, 63, 64, 129] {
         let mut xml = String::from("<r xmlns:p=\"urn:example:p\" xmlns:q=\"urn:example:p\">");
         for row in 0..50 {
             let attributes = if row % 7 == 3 { 5 } else { count };
@@ -380,21 +387,21 @@ fn namespaces_in(xot: &Xot, document: xot::Node) -> Vec<(String, Option<String>)
 
 #[test]
 fn prefixes_resolve_as_many_declarations_come_into_scope_and_go_out_of_it() {
-    // the elements e declare 70 prefixes each, more than a scan of the
+    // the elements e declare 300 prefixes each, more than a scan of the
     // bindings is kept for; f declares a few; the prefix p5 is declared on
     // r, again on each e, and on the g inside the second e
     let declarations = |namespace: &str| -> String {
-        (0..70)
+        (0..300)
             .map(|i| format!(" xmlns:p{i}=\"urn:example:{namespace}{i}\""))
             .collect()
     };
     let xml = format!(
         concat!(
             r#"<r xmlns:p5="urn:example:r"><p5:a p5:x="1"/>"#,
-            r#"<e{}><p5:a p5:x="1"/><p69:a p69:x="1"/></e>"#,
+            r#"<e{}><p5:a p5:x="1"/><p299:a p299:x="1"/></e>"#,
             r#"<p5:a p5:x="1"/>"#,
             r#"<e{}><g xmlns:p5="urn:example:g"><p5:a p5:x="1"/></g><p5:a p5:x="1"/></e>"#,
-            r#"<f xmlns:p69="urn:example:f"><p5:a p5:x="1"/><p69:a p69:x="1"/></f>"#,
+            r#"<f xmlns:p299="urn:example:f"><p5:a p5:x="1"/><p299:a p299:x="1"/></f>"#,
             r#"<p5:a p5:x="1"/></r>"#
         ),
         declarations("e"),
@@ -406,7 +413,7 @@ fn prefixes_resolve_as_many_declarations_come_into_scope_and_go_out_of_it() {
         ("urn:example:r", some("urn:example:r")),
         ("", None),
         ("urn:example:e5", some("urn:example:e5")),
-        ("urn:example:e69", some("urn:example:e69")),
+        ("urn:example:e299", some("urn:example:e299")),
         ("urn:example:r", some("urn:example:r")),
         ("", None),
         ("", None),
@@ -427,16 +434,79 @@ fn prefixes_resolve_as_many_declarations_come_into_scope_and_go_out_of_it() {
         assert_eq!(namespaces_in(&xot, document), expected);
     }
     // a prefix of an element that has ended is not bound any more
-    let outside = format!(r#"<r><e{}/><p69:a/></r>"#, declarations("e"));
+    let outside = format!(r#"<r><e{}/><p299:a/></r>"#, declarations("e"));
     for compact in FORMS {
         let mut xot = Xot::new();
         let error = xot
             .parse_with_options(&outside, options(compact))
             .unwrap_err();
         assert!(
-            matches!(error, ParseError::UnknownPrefix(ref prefix, _) if prefix == "p69"),
+            matches!(error, ParseError::UnknownPrefix(ref prefix, _) if prefix == "p299"),
             "{error:?}"
         );
+    }
+}
+
+#[test]
+fn prefixes_resolve_where_each_element_brings_many_declarations_into_scope() {
+    // a root with `outer` declarations and elements e with `inner` each,
+    // so that the declarations in scope cross the count from which the
+    // namespace of a prefix is looked up in an index inside each e, and
+    // fall back to a few, or stay many, at its end; the prefixes inner0.. of the
+    // first e are not bound in the second, which declares other0.. instead
+    for outer in [0, 30, 126, 127, 128, 129, 200] {
+        for inner in [2, 60, 130, 131, 300] {
+            let mut xml = String::from("<r");
+            for i in 0..outer {
+                xml.push_str(&format!(" xmlns:o{i}=\"urn:example:o{i}\""));
+            }
+            xml.push('>');
+            // r, then each e, which has no namespace and no attribute, and
+            // the elements inside it
+            let mut expected = vec![(String::new(), None)];
+            for (k, prefix) in ["inner", "other", "inner"].iter().enumerate() {
+                xml.push_str("<e");
+                for i in 0..inner {
+                    xml.push_str(&format!(" xmlns:{prefix}{i}=\"urn:example:{k}:{i}\""));
+                }
+                xml.push('>');
+                expected.push((String::new(), None));
+                let last = inner - 1;
+                xml.push_str(&format!("<{prefix}0:a {prefix}{last}:x=\"1\"/>"));
+                expected.push((
+                    format!("urn:example:{k}:0"),
+                    Some(format!("urn:example:{k}:{last}")),
+                ));
+                if outer > 0 {
+                    let o = outer / 2;
+                    xml.push_str(&format!("<o{o}:a o0:x=\"1\"/>"));
+                    expected.push((format!("urn:example:o{o}"), Some("urn:example:o0".into())));
+                }
+                xml.push_str("</e>");
+            }
+            xml.push_str("</r>");
+            for compact in FORMS {
+                let mut xot = Xot::new();
+                let document = xot.parse_with_options(&xml, options(compact)).unwrap();
+                assert_eq!(
+                    namespaces_in(&xot, document),
+                    expected,
+                    "{outer} outer, {inner} inner"
+                );
+            }
+            // the prefixes of the first e are not bound in the second
+            let undeclared = xml.replacen("<other0:a", "<inner0:a", 1);
+            for compact in FORMS {
+                let mut xot = Xot::new();
+                let error = xot
+                    .parse_with_options(&undeclared, options(compact))
+                    .unwrap_err();
+                assert!(
+                    matches!(error, ParseError::UnknownPrefix(ref prefix, _) if prefix == "inner0"),
+                    "{outer} outer, {inner} inner: {error:?}"
+                );
+            }
+        }
     }
 }
 
@@ -471,6 +541,46 @@ fn names_that_differ_only_in_their_middle_are_not_duplicates() {
             let duplicate = format!("{xml} {name}=\"w\"/>");
             for compact in FORMS {
                 assert_duplicate(&duplicate, &name, compact);
+            }
+        }
+    }
+}
+
+#[test]
+fn names_that_share_their_first_and_last_bytes_are_not_duplicates() {
+    // generated names with a common start and end, short and long, on both
+    // sides of the counts where the check starts to compare keys and where
+    // it stops comparing with each attribute before
+    let shapes: [fn(usize) -> String; 5] = [
+        |i| format!("n{i:03}_value"),
+        |i| format!("a_long_generated_attribute_name_{i:04}_of_the_record_value"),
+        |i| format!("x{}y", "z".repeat(i)),
+        |i| format!("v{i:04}"),
+        |i| {
+            let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
+            format!("k{}{}", letter(i / 26), letter(i))
+        },
+    ];
+    for shape in shapes {
+        for count in [2, 7, 8, 9, 11, 12, 13, 127, 128, 129, 300] {
+            let mut xml = String::from("<e");
+            for i in 0..count {
+                xml.push_str(&format!(" {}=\"{}\"", shape(i), i));
+            }
+            for compact in FORMS {
+                let mut xot = Xot::new();
+                let document = xot
+                    .parse_with_options(&format!("{xml}/>"), options(compact))
+                    .unwrap();
+                let e = xot.document_element(document).unwrap();
+                assert_eq!(xot.attributes(e).iter().count(), count);
+            }
+            for repeat in [0, count / 2, count - 1] {
+                let name = shape(repeat);
+                let duplicate = format!("{xml} {name}=\"w\"/>");
+                for compact in FORMS {
+                    assert_duplicate(&duplicate, &name, compact);
+                }
             }
         }
     }

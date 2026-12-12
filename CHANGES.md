@@ -938,19 +938,19 @@
 
 - The parser checks a start tag for duplicate attributes and duplicate
   namespace declarations in time that grows with the number of them, not
-  with its square: past 128 attributes, or 32 declarations or attributes
+  with its square: past 128 attributes, 40 declarations, or 32 attributes
   for the check of expanded names, in one start tag, the checks look each
-  one up in a set instead of comparing it with all those before it; below
-  that, the check of prefixes and local names compares a short key of the
-  two names before the names, so that start tags with a few attributes
-  parse about as fast as before and those with tens of them faster. An
-  element with 100,000 attributes took minutes to parse, and now parses in
-  well under a second. With more than 64 namespace declarations in scope,
-  the namespace of a prefix is found through an index instead of by a
-  scan of the declarations in scope, so that a document with many
-  declarations that are used deep inside it parses in linear time. The
-  errors and their spans are unchanged, and a parse makes no more hash
-  states than before.
+  one up in a set instead of comparing it with all those before it. Below
+  that, past 12 attributes, the check of prefixes and local names compares
+  a key made from every byte of the two names before the names, so that
+  start tags with a few attributes parse about as fast as before and those
+  with tens of them faster. An element with 100,000 attributes
+  took minutes to parse, and now parses in well under a second. With more
+  than 256 namespace declarations in scope, the namespace of a prefix is
+  found through an index instead of by a scan of the declarations in
+  scope, so that a document with many declarations that are used deep
+  inside it parses in linear time. The errors and their spans are
+  unchanged, and a parse makes no more hash states than before.
 
 ### Other changes
 

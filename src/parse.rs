@@ -377,30 +377,30 @@ struct DocumentBuilder<'a, S: TreeSink, W: TextFilter = KeepText> {
     /// kept from one start tag to the next, so that it does not take memory
     /// again for each element.
     attributes: Vec<AttributeBuilder<'a>>,
-    /// For each of `attributes`, its `name_key`, from the second attribute
-    /// of a start tag on and while there are fewer than `NAME_SCAN_MAX`: the
-    /// check for a duplicate prefix and local name compares two strings only
-    /// where the keys are equal. Kept in the same way.
+    /// For each of `attributes`, its `name_key`, from the `KEYS_FROM`th
+    /// attribute of a start tag on: the check for a duplicate prefix and
+    /// local name compares two strings only where the keys are equal. Empty
+    /// while the start tag has fewer attributes. Kept in the same way.
     attribute_keys: Vec<u64>,
     /// The ids and the spans of the name and of the value of the attributes
     /// of the element opened last, kept in the same way.
     attribute_spans: AttributeSpans,
-    /// The checks for a duplicate in a start tag compare with each attribute
-    /// or declaration before it while there are fewer than `SCAN_MAX`
-    /// (`NAME_SCAN_MAX` for the prefixes and local names), and
-    /// look up these sets after that, which they fill when they first need
-    /// them: a start tag with many attributes costs time in proportion to
-    /// their number, not to its square. A set of ids holds for each id the
-    /// number of the start tag that had it last, so that a start tag empties
-    /// it by taking the next number, and its memory is kept from one start
-    /// tag to the next. The paths through the sets are out of line, so that a
-    /// start tag with a few attributes runs the code it ran before. A
-    /// `BTreeSet` makes no hash state, which would change the order of the
-    /// hash maps made after a parse.
-    ///
-    /// The prefixes and local names of the attributes of the start tag that
-    /// is being read.
-    attribute_names: BTreeSet<(&'a str, &'a str)>,
+    // The checks for a duplicate in a start tag compare with each attribute
+    // or declaration before it while there are fewer than `SCAN_MAX`
+    // (`NAME_SCAN_MAX` for the prefixes and local names, `DECLARATION_SCAN_MAX`
+    // for the declarations), and look up the three sets below after that,
+    // which they fill when they first need them: a start tag with many
+    // attributes costs time in proportion to their number, not to its
+    // square. A set of ids holds for each id the number of the start tag that
+    // had it last, so that a start tag empties it by taking the next number,
+    // and its memory is kept from one start tag to the next. The paths
+    // through the sets are out of line, so that a start tag with a few
+    // attributes runs the code it ran before. A `BTreeSet` makes no hash
+    // state, which would change the order of the hash maps made after a
+    // parse.
+    /// The keys, prefixes and local names of the attributes of the start tag
+    /// that is being read.
+    attribute_names: BTreeSet<(u64, &'a str, &'a str)>,
     /// The names of the attributes of the element that is being opened.
     attribute_ids: IdSet,
     /// The prefixes that the start tag that is being read declares.
@@ -471,35 +471,76 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
     }
 
     /// Whether the start tag declares `prefix_id` already, through the set,
-    /// for a start tag with `SCAN_MAX` declarations or more.
+    /// for a start tag with `DECLARATION_SCAN_MAX` declarations or more.
     #[cold]
     #[inline(never)]
     fn is_declared_in_set(&mut self, prefix_id: PrefixId) -> bool {
         if !self.declared_prefixes.in_use {
-            self.declared_prefixes.start();
-            for &(declared, _) in self.name_id_builder.declarations() {
-                self.declared_prefixes.insert(declared.0);
-            }
+            self.declared_prefixes.start_with(
+                self.name_id_builder
+                    .declarations()
+                    .iter()
+                    .map(|(declared, _)| declared.0),
+            );
             self.sets_in_use = true;
         }
         self.declared_prefixes.insert(prefix_id.0)
     }
 
     /// Whether the start tag has an attribute with this prefix and local
+    /// name already, by its key, for a start tag with `KEYS_FROM` attributes
+    /// or more and fewer than `NAME_SCAN_MAX`: the strings are compared only
+    /// where the keys are equal.
+    #[inline(never)]
+    fn is_attribute_by_key(&mut self, prefix: &str, name: &str) -> bool {
+        if self.attribute_keys.is_empty() {
+            // the attributes before the `KEYS_FROM`th have no key yet
+            self.attribute_keys.extend(
+                self.attributes
+                    .iter()
+                    .map(|a| name_key(a.prefix.as_str(), a.name.as_str())),
+            );
+        }
+        let key = name_key(prefix, name);
+        let is_duplicate =
+            self.attribute_keys
+                .iter()
+                .zip(&self.attributes)
+                .any(|(&seen, attribute_builder)| {
+                    seen == key
+                        && same_name(
+                            attribute_builder.prefix.as_str(),
+                            attribute_builder.name.as_str(),
+                            prefix,
+                            name,
+                        )
+                });
+        // the key of the attribute that is pushed after the check, if it is
+        // not a duplicate
+        self.attribute_keys.push(key);
+        is_duplicate
+    }
+
+    /// Whether the start tag has an attribute with this prefix and local
     /// name already, through the set, for a start tag with `NAME_SCAN_MAX`
-    /// attributes or more.
+    /// attributes or more. The set orders by the keys first, which are
+    /// cheaper to compare than the names.
     #[cold]
     #[inline(never)]
     fn is_attribute_in_set(&mut self, prefix: &'a str, name: &'a str) -> bool {
         if self.attribute_names.is_empty() {
+            // `is_attribute_by_key` made the keys of the attributes before
             self.attribute_names.extend(
-                self.attributes
+                self.attribute_keys
                     .iter()
-                    .map(|a| (a.prefix.as_str(), a.name.as_str())),
+                    .zip(&self.attributes)
+                    .map(|(&key, a)| (key, a.prefix.as_str(), a.name.as_str())),
             );
             self.sets_in_use = true;
         }
-        !self.attribute_names.insert((prefix, name))
+        !self
+            .attribute_names
+            .insert((name_key(prefix, name), prefix, name))
     }
 
     /// Whether the element has an attribute named `name_id` already, through
@@ -553,7 +594,7 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
         let prefix_id = self.name_id_builder.prefix_id(declared, xot);
         // like any attribute, a declaration can be on an element only once
         let declarations = self.name_id_builder.declarations();
-        let is_duplicate = if declarations.len() < SCAN_MAX {
+        let is_duplicate = if declarations.len() < DECLARATION_SCAN_MAX {
             declarations.iter().any(|(p, _)| *p == prefix_id)
         } else {
             self.is_declared_in_set(prefix_id)
@@ -582,28 +623,18 @@ impl<'a, S: TreeSink, W: TextFilter> DocumentBuilder<'a, S, W> {
         name: StrSpan<'a>,
         value: StrSpan<'a>,
     ) -> Result<(), ParseError> {
-        let is_duplicate = if self.attributes.is_empty() {
-            false
-        } else if self.attributes.len() < NAME_SCAN_MAX {
-            if self.attribute_keys.is_empty() {
-                // the first attribute has no key yet: a start tag with one
-                // attribute does not make one
-                let first = &self.attributes[0];
-                let first_key = name_key(first.prefix.as_str(), first.name.as_str());
-                self.attribute_keys.push(first_key);
-            }
-            let key = name_key(prefix.as_str(), name.as_str());
-            let is_duplicate = self.attribute_keys.iter().zip(&self.attributes).any(
-                |(&seen, attribute_builder)| {
-                    seen == key
-                        && attribute_builder.prefix.as_str() == prefix.as_str()
-                        && attribute_builder.name.as_str() == name.as_str()
-                },
-            );
-            // the key of the attribute that is pushed below, if it is not a
-            // duplicate
-            self.attribute_keys.push(key);
-            is_duplicate
+        let count = self.attributes.len();
+        let is_duplicate = if count < KEYS_FROM {
+            self.attributes.iter().any(|attribute_builder| {
+                same_name(
+                    attribute_builder.prefix.as_str(),
+                    attribute_builder.name.as_str(),
+                    prefix.as_str(),
+                    name.as_str(),
+                )
+            })
+        } else if count < NAME_SCAN_MAX {
+            self.is_attribute_by_key(prefix.as_str(), name.as_str())
         } else {
             self.is_attribute_in_set(prefix.as_str(), name.as_str())
         };
@@ -1436,15 +1467,29 @@ type AttributeSpans = Vec<(NameId, Span, Span)>;
 
 /// With more bindings than this in scope, the namespace of a prefix is
 /// found through an index (see `NameIdBuilder::indexed`), until fewer than
-/// `INDEX_BELOW` are in scope: an element that declares a few prefixes
-/// does not make the index and drop it again each time.
-const INDEX_ABOVE: usize = 64;
-const INDEX_BELOW: usize = 32;
+/// `INDEX_BELOW` are in scope. Below, a scan of the bindings from the
+/// innermost costs less than keeping the index up on every declaration;
+/// above, the index pays for itself. Between the two, an element that
+/// declares a few prefixes does not make the index and drop it again each
+/// time.
+const INDEX_ABOVE: usize = 256;
+const INDEX_BELOW: usize = 128;
 
-/// Up to how many attributes or declarations of a start tag a check for a
-/// duplicate compares with each one before it, before it uses a set (see
-/// `DocumentBuilder::attribute_names`).
+/// Up to how many attributes of a start tag the check for a duplicate
+/// expanded name compares with each one before it, before it uses a set (see
+/// `DocumentBuilder::attribute_ids`).
 const SCAN_MAX: usize = 32;
+
+/// Up to how many declarations of a start tag the check for a prefix
+/// declared twice compares with each one before it, before it uses
+/// `DocumentBuilder::declared_prefixes`: comparing ids costs less than
+/// filling the set up to about this many.
+const DECLARATION_SCAN_MAX: usize = 40;
+
+/// From how many attributes on, the check for a duplicate prefix and local
+/// name compares the keys of `name_key` first: with fewer, comparing the
+/// names costs less than making the keys.
+const KEYS_FROM: usize = 12;
 
 /// Up to how many attributes of a start tag the check for a duplicate
 /// prefix and local name compares with each one before it, before it uses
@@ -1452,27 +1497,78 @@ const SCAN_MAX: usize = 32;
 /// of `name_key` with each attribute before is cheaper than filling the set.
 const NAME_SCAN_MAX: usize = 128;
 
-/// A key of a prefix and a local name, made of their lengths and of a few
-/// of their bytes: two attributes with the same prefix and local name have
+const _: () = assert!(KEYS_FROM < NAME_SCAN_MAX);
+
+/// Whether two attributes have the same prefix and local name. The lengths
+/// come first, as the names of a start tag mostly differ in them, and the
+/// prefixes are compared byte by byte only where they are not empty: a
+/// comparison of two strings calls `memcmp` even when they are empty.
+#[inline(always)]
+fn same_name(prefix_a: &str, name_a: &str, prefix_b: &str, name_b: &str) -> bool {
+    name_a.len() == name_b.len()
+        && prefix_a.len() == prefix_b.len()
+        && name_a == name_b
+        && (prefix_a.is_empty() || prefix_a == prefix_b)
+}
+
+/// A key of a prefix and a local name, made of their lengths and of every
+/// byte of the two: two attributes with the same prefix and local name have
 /// the same key, so the check for a duplicate compares the strings only
-/// where the keys are equal (which, for names that differ, is rare: the
-/// names of a start tag mostly differ in their last bytes). It is not a
-/// hash: whatever the keys, the check compares at most `NAME_SCAN_MAX`
-/// attributes with each one.
+/// where the keys are equal. Each step is a bijection of the key, and the
+/// words of a name of a given length give back each of its bytes, so two
+/// names of one length of up to 8 bytes with the same prefix never have
+/// the same key, and other names rarely do. It is a fixed function, not a
+/// hash with a random state: whatever the keys, the check compares at most
+/// `NAME_SCAN_MAX` attributes with each one.
 #[inline]
 fn name_key(prefix: &str, name: &str) -> u64 {
-    let prefix = prefix.as_bytes();
-    let name = name.as_bytes();
-    let len = name.len();
-    let byte = |bytes: &[u8], at: usize| bytes.get(at).map_or(0, |&b| b as u64);
-    ((len as u64) << 40)
-        ^ ((prefix.len() as u64) << 32)
-        ^ byte(name, len.wrapping_sub(1))
-        ^ (byte(name, len.wrapping_sub(2)) << 8)
-        ^ (byte(name, len.wrapping_sub(3)) << 16)
-        ^ (byte(name, len / 2) << 24)
-        ^ (byte(name, 0) << 56)
-        ^ (byte(prefix, prefix.len().wrapping_sub(1)) << 48)
+    let key = ((name.len() as u64) << 32) | prefix.len() as u64;
+    let key = key_bytes(key_bytes(key, prefix.as_bytes()), name.as_bytes());
+    key ^ (key >> 32)
+}
+
+/// One step of `name_key`: a bijection of `key` for each `word`, and of
+/// `word` for each `key`.
+#[inline(always)]
+fn key_step(key: u64, word: u64) -> u64 {
+    // an odd number with its bits mixed, as in the hashes of the Fx family
+    const MIX: u64 = 0x517c_c1b7_2722_0a95;
+    (key ^ word).wrapping_mul(MIX)
+}
+
+/// `key` after the steps of `name_key` for the bytes of a name: 8 at a
+/// time and then the last 8, which may overlap those before; the first
+/// 4 and the last 4 of 4 to 8 bytes; the first, the middle and
+/// the last of fewer. Every byte is read, with a few loads.
+#[inline(always)]
+fn key_bytes(key: u64, bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let word = |at: usize| {
+        let mut word = [0; 8];
+        word.copy_from_slice(&bytes[at..at + 8]);
+        u64::from_le_bytes(word)
+    };
+    let half = |at: usize| {
+        let mut half = [0; 4];
+        half.copy_from_slice(&bytes[at..at + 4]);
+        u32::from_le_bytes(half) as u64
+    };
+    if len >= 8 {
+        let mut key = key;
+        let mut at = 0;
+        while at + 8 < len {
+            key = key_step(key, word(at));
+            at += 8;
+        }
+        key_step(key, word(len - 8))
+    } else if len >= 4 {
+        key_step(key, half(0) | (half(len - 4) << 32))
+    } else if len > 0 {
+        let byte = |at: usize| bytes[at] as u64;
+        key_step(key, byte(0) | (byte(len / 2) << 8) | (byte(len - 1) << 16))
+    } else {
+        key
+    }
 }
 
 /// A set of ids (of names or of prefixes) for the duplicate checks of a
@@ -1496,6 +1592,21 @@ impl IdSet {
             self.tag = 1;
         }
         self.in_use = true;
+    }
+
+    /// The set holds `ids` only, for the start tag that is being read: it
+    /// grows once for all of them, so that filling it costs about as much
+    /// as one more scan of them.
+    fn start_with(&mut self, ids: impl Iterator<Item = u32> + Clone) {
+        self.start();
+        if let Some(last) = ids.clone().max() {
+            if last as usize >= self.tags.len() {
+                self.tags.resize(last as usize + 1, 0);
+            }
+        }
+        for id in ids {
+            self.tags[id as usize] = self.tag;
+        }
     }
 
     /// Add `id`: whether it was in the set already.
