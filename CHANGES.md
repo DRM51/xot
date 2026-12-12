@@ -553,6 +553,13 @@
   that takes it, and a slot whose generation reaches `u32::MAX` is not used
   again, so a removed node never compares equal to a later one.
 
+- A start tag with very many attributes or namespace declarations, or a
+  document with very many namespace declarations in scope, took time that
+  grew with the square of their number to parse: an element with 100,000
+  attributes, under two megabytes of input, took minutes. The checks of
+  start tags and the lookup of prefixes now take linear time (see
+  Optimizations).
+
 ### Optimizations
 
 - Xot keeps its nodes in an arena of its own instead of indextree's. A node
@@ -928,6 +935,7 @@
   0.961. The table (8 KiB) is made only once a parse has looked up 8
   names, so parsing a document or fragment with fewer names costs no more
   than before.
+
 - The parser checks a start tag for duplicate attributes and duplicate
   namespace declarations in time that grows with the number of them, not
   with its square: past 128 attributes, or 32 declarations or attributes
